@@ -72,7 +72,7 @@ import Testing
             GlobalKnownHostsFile /dev/null
             LogLevel DEBUG3
             LogVerbose *
-            ProxyCommand echo \(proxyStderr) >&2; : \(sentinel)
+            ProxyCommand sh -c "echo \(proxyStderr) >&2; : \(sentinel)"
         """.write(to: config, atomically: true, encoding: .utf8)
 
         let hosts = try SSHConfigParser.load(from: config)
