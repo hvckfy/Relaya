@@ -93,18 +93,19 @@ internal sealed class SyncPage : UserControl
         };
         foreach (var c in list)
         {
+            var recovery = p.backend != SyncBackend.Git && SyncService.IsBaselineRecovery(c.path);
             var sides = new Grid { ColumnSpacing = 12, ColumnDefinitions = { new(), new() } };
-            var mine = Version(L("Мой"), c.mine);
-            var theirs = Version(L("С другой машины"), c.theirs);
+            var mine = Version(L("Мой"), recovery ? L(c.mine) : c.mine);
+            var theirs = Version(L("С другой машины"), recovery ? L(c.theirs) : c.theirs);
             Grid.SetColumn((FrameworkElement)theirs, 1);
             sides.Children.Add(mine);
             sides.Children.Add(theirs);
-            var box = new RadioButtons { Items = { L("Оставить мой"), L("Взять с другой машины") }, SelectedIndex = 0, MaxColumns = 2 };
+            var box = new RadioButtons { Items = { recovery ? L("Отложить") : L("Оставить мой"), recovery ? L("Восстановить базу") : L("Взять с другой машины") }, SelectedIndex = 0, MaxColumns = 2 };
             choices.Add((c.path, box));
             panel.Children.Add(new StackPanel
             {
                 Spacing = 8,
-                Children = { new TextBlock { Text = c.path, Style = Style("SubtitleTextBlockStyle") }, sides, box },
+                Children = { new TextBlock { Text = recovery ? "base/ssh/config" : c.path, Style = Style("SubtitleTextBlockStyle") }, sides, box },
             });
         }
         var dialog = new ContentDialog
@@ -433,6 +434,9 @@ internal sealed class SyncPage : UserControl
             row.Status.Foreground = state is SyncService.State.Failed or SyncService.State.Conflict
                 ? Brush("SystemFillColorCriticalBrush") : Brush("TextFillColorSecondaryBrush");
             row.Conflict.Visibility = state == SyncService.State.Conflict ? Visibility.Visible : Visibility.Collapsed;
+            var recovery = p.backend != SyncBackend.Git && sync.ConflictsOf(p).Any(c => SyncService.IsBaselineRecovery(c.path));
+            foreach (var shortcut in row.Conflict.Children.OfType<Button>().Take(2))
+                shortcut.Visibility = recovery ? Visibility.Collapsed : Visibility.Visible;
             row.TrustKey.Visibility = state == SyncService.State.Failed && p.backend == SyncBackend.Git
                 && message?.Contains(L("Сервер ещё не знаком")) == true ? Visibility.Visible : Visibility.Collapsed;
         }

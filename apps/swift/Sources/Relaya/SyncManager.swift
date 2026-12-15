@@ -8,7 +8,7 @@ import RelayaCore
 @Observable
 final class SyncManager {
     enum State: Equatable {
-        case idle, syncing
+        case idle, syncing, cacheRestored
         case conflict([GitSync.Conflict])
         case failed(String)
     }
@@ -136,6 +136,7 @@ final class SyncManager {
     func sync(_ id: Sync.Profile.ID, interactive: Bool = true) async {
         guard let p = profiles.first(where: { $0.id == id }), p.enabled, state(p) != .syncing else { return }
         if case .conflict = state(p), !interactive { return }
+        if state(p) == .cacheRestored, !interactive { return }
         states[id] = .syncing
         let pass = await keysPassphrase(p, interactive: interactive)
         var imported: [Sync.Item] = []
@@ -183,11 +184,21 @@ final class SyncManager {
         var imported: [Sync.Item] = []
         do {
             if p.backend == .iCloud {
-                if case .synced(_, let items) = try await FolderSync.merge(
+                switch try await FolderSync.merge(
                     p, passphrase: pass, folder: FolderSync.folder(for: p),
                     keepMine: choices)
                 {
+                case .conflict(let remaining):
+                    states[id] = .conflict(remaining)
+                    return
+                case .synced(_, let items):
+                    if choices.keys.contains(where: FolderSync.isBaselineRecovery) {
+                        states[id] = .cacheRestored
+                        return
+                    }
                     imported = items
+                case .upToDate:
+                    break
                 }
             } else {
                 imported = try await git.resolve(choices, profile: p, passphrase: pass)

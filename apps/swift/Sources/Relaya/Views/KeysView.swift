@@ -425,6 +425,8 @@ private struct KeyHostsSheet: View {
     @Environment(\.dismiss) private var dismiss
     let key: SSHKey
     @State private var all: [String] = []
+    @State private var assignment: KeyHosts.Assignment?
+    @State private var listedHosts: [SSHHost] = []
     @State private var selected: Set<String> = []
     @State private var newHost = ""
     @State private var gitAdded: Set<String> = []
@@ -433,7 +435,7 @@ private struct KeyHostsSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                let isGit: (String) -> Bool = { alias in model.hosts.first { $0.alias == alias }?.isGitService ?? gitAdded.contains(alias) }
+                let isGit: (String) -> Bool = { alias in listedHosts.first { $0.alias == alias }?.isGitService ?? gitAdded.contains(alias) }
                 Section {
                     ForEach(all.filter { !isGit($0) }, id: \.self) { alias in row(alias) }
                 } header: {
@@ -441,7 +443,7 @@ private struct KeyHostsSheet: View {
                 } footer: {
                     Text(
                         L(
-                            "Для выбранных в ~/.ssh/config ставится IdentityFile этого ключа и IdentitiesOnly yes — ssh не будет перебирать другие ключи агента. Перед записью делается копия config.bak."
+                            "Для выбранных в ~/.ssh/config ставится IdentityFile этого ключа и IdentitiesOnly yes — ssh не будет перебирать другие ключи агента. Прежняя конфигурация сохраняется в config.bak."
                         ))
                 }
                 Section {
@@ -467,14 +469,22 @@ private struct KeyHostsSheet: View {
                 Spacer()
                 Button(L("Отмена")) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(L("Сохранить"), action: save).keyboardShortcut(.defaultAction)
+                    .disabled(assignment == nil)
             }
             .padding()
         }
         .frame(width: 520, height: 560)
         .onAppear {
-            let text = (try? model.store.loadDocument().text) ?? ""
-            all = KeyHosts.allAliases(text)
-            selected = Set(KeyHosts.hosts(text, key: key.path))
+            guard assignment == nil else { return }
+            do {
+                let opened = try KeyHosts.Assignment(store: model.store, key: key.path)
+                all = opened.aliases
+                selected = opened.selected
+                listedHosts = SSHConfigParser.parse(opened.snapshot.text)
+                assignment = opened
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -486,7 +496,7 @@ private struct KeyHostsSheet: View {
         ) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(alias)
-                if let h = model.hosts.first(where: { $0.alias == alias }) {
+                if let h = listedHosts.first(where: { $0.alias == alias }) {
                     Text(h.subtitle).font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -506,9 +516,12 @@ private struct KeyHostsSheet: View {
 
     private func save() {
         do {
-            let text = try model.store.loadDocument().text
-            let updated = KeyHosts.bind(text, key: key.path, hosts: all.filter(selected.contains))
-            try model.store.save(SSHConfigDocument(text: updated))
+            guard let assignment else { throw SSHConfigDocument.EditError.stalePreview }
+            do {
+                try assignment.save(all.filter(selected.contains), to: model.store)
+            } catch let warning as SSHConfigStore.CommittedButBackupPublicationFailed {
+                model.alertMessage = warning.localizedDescription
+            }
             model.reloadHosts()
             dismiss()
         } catch {

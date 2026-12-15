@@ -2,7 +2,7 @@
 //! Такие программы — потомки нашего ssh и наследуют сокет askpass: клиенты не выдают им сохранённый пароль.
 //! Разбор статический: `ssh -G` не подходит — он сам выполняет `Match exec`.
 
-use crate::ssh_config::split_key_value;
+use crate::ssh_config::{simple_host_names, split_key_value};
 use std::path::{Path, PathBuf};
 
 /// Как у ssh (READCONF_MAX_DEPTH = 16); глубже — не знаем, что там, и считаем рискованным.
@@ -75,9 +75,9 @@ fn wildcard(pattern: &str, name: &str) -> bool {
 }
 
 /// `Host a *.lan !db.lan`: хоть один положительный шаблон совпал и ни один `!` не совпал.
-fn host_matches(patterns: &str, alias: &str) -> bool {
+fn host_matches(patterns: &[String], alias: &str) -> bool {
     let mut hit = false;
-    for p in patterns.split_whitespace() {
+    for p in patterns {
         if let Some(neg) = p.strip_prefix('!') {
             if wildcard(neg, alias) {
                 return false;
@@ -116,7 +116,8 @@ pub fn config_runs_commands_in(text: String, alias: String, ssh_dir: String) -> 
         match key.as_str() {
             "host" => {
                 in_match = false;
-                applies = host_matches(&value, &alias);
+                let Some(names) = simple_host_names(&value) else { return true };
+                applies = host_matches(&names, &alias);
             }
             "match" => {
                 in_match = true;
@@ -155,6 +156,14 @@ pub fn config_runs_commands(text: String, alias: String) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_and_uncertain_host_headers_do_not_enable_password_automation() {
+        let risky = |text: &str| config_runs_commands_in(text.into(), "box".into(), "/unused".into());
+        assert!(risky("Host \"box\" 'peer'\n ProxyCommand fixture\n"));
+        assert!(risky("Host bo\"x\"\n ProxyCommand fixture\n"));
+        assert!(!risky("Host \"other\" 'peer'\n ProxyCommand fixture\n"));
+    }
 
     fn runs(text: &str, alias: &str) -> bool {
         config_runs_commands_in(text.into(), alias.into(), "/nonexistent/.ssh".into())

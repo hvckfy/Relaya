@@ -67,6 +67,19 @@ impl SyncProfile {
             || self.scope.hosts.contains(&h.alias)
             || h.group.as_ref().map(|g| self.scope.groups.contains(g)).unwrap_or(false)
     }
+    fn tracks_local_config(&self, items: &HashSet<SyncItem>) -> bool {
+        items.contains(&SyncItem::SshConfig)
+            || items.contains(&SyncItem::Tunnels)
+            || (!self.scope.all_hosts && items.contains(&SyncItem::Desktops))
+    }
+    fn needs_export_config(&self, items: &HashSet<SyncItem>) -> bool {
+        self.tracks_local_config(items) || items.contains(&SyncItem::Keys)
+    }
+    fn needs_shared_config(&self, items: &HashSet<SyncItem>) -> bool {
+        items.contains(&SyncItem::SshConfig)
+            || (!self.scope.all_hosts
+                && [SyncItem::Tunnels, SyncItem::Desktops, SyncItem::Keys].iter().any(|item| items.contains(item)))
+    }
 }
 
 #[uniffi::export]
@@ -101,6 +114,99 @@ impl SyncPaths {
 
 fn read(p: &Path) -> Option<Vec<u8>> {
     fs::read(p).ok()
+}
+
+fn read_config_bytes(path: &Path) -> Result<Option<Vec<u8>>, CoreError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(CoreError::Io(format!("{}: {e}", path.display()))),
+    }
+}
+
+fn read_config(path: &Path) -> Result<Option<String>, CoreError> {
+    read_config_bytes(path)?
+        .map(|bytes| String::from_utf8(bytes).map_err(|e| CoreError::Io(format!("{}: {e}", path.display()))))
+        .transpose()
+}
+
+#[cfg(target_os = "macos")]
+fn lock_config(paths: &SyncPaths) -> Result<fs::File, CoreError> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&paths.ssh)?;
+    let dir = fs::File::open(&paths.ssh)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+fn validate_host_blocks(text: &str, affected: &HashSet<String>) -> Result<(), CoreError> {
+    if affected.is_empty() {
+        return Ok(());
+    }
+    crate::ssh_config::unique_host_blocks(text.lines(), affected)?;
+    for line in text.lines() {
+        let (key, value) = split_key_value(line.trim());
+        if key == "include" {
+            return Err(CoreError::Io("Синхронизация хостов остановлена: конфигурация содержит Include".into()));
+        }
+        if key == "host" {
+            let names = aliases(&value);
+            let relevant = names.iter().any(|name| affected.contains(&name.to_ascii_lowercase()));
+            if relevant && names.iter().any(|name| name.contains(['*', '?', '!'])) {
+                return Err(CoreError::Io("Синхронизация хостов остановлена: общий блок содержит шаблон Host".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checked_merge(local: &str, incoming: String) -> Result<String, CoreError> {
+    let names: HashSet<_> = parse_config(incoming.clone()).into_iter().map(|h| h.alias).collect();
+    if names.is_empty() {
+        return Ok(local.to_owned());
+    }
+    let affected: HashSet<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    if parse_config(local.to_owned())
+        .iter()
+        .any(|h| affected.contains(&h.alias.to_ascii_lowercase()) && !names.contains(&h.alias))
+    {
+        return Err(CoreError::Io("Синхронизация хостов остановлена: алиас объявлен несколько раз".into()));
+    }
+    validate_host_blocks(local, &affected)?;
+    validate_host_blocks(&incoming, &affected)?;
+    Ok(merge_blocks(local, incoming))
+}
+
+fn scoped_incoming(
+    profile: &SyncProfile,
+    local: &str,
+    incoming: String,
+    incoming_hosts: &[crate::ssh_config::SshHost],
+) -> Result<String, CoreError> {
+    let (mut inside, mut outside) = (HashSet::new(), HashSet::new());
+    for host in parse_config(local.to_owned()) {
+        let aliases = if profile.contains(&host) { &mut inside } else { &mut outside };
+        aliases.insert(host.alias.to_ascii_lowercase());
+    }
+    let wanted: Vec<_> = incoming_hosts
+        .iter()
+        .filter(|h| profile.contains(h) && !h.is_git_service())
+        .filter(|h| {
+            let alias = h.alias.to_ascii_lowercase();
+            // Mixed occurrences stay in the validation set so the import refuses an ambiguous write.
+            !outside.contains(&alias) || inside.contains(&alias)
+        })
+        .map(|h| h.alias.clone())
+        .collect();
+    let affected = wanted.iter().map(|a| a.to_ascii_lowercase()).collect();
+    validate_host_blocks(&incoming, &affected)?;
+    validate_host_blocks(local, &affected)?;
+    Ok(config_extract(incoming, wanted))
 }
 
 fn write_if_changed(dir: &Path, rel: &str, data: &[u8], changed: &mut Vec<String>) -> Result<(), CoreError> {
@@ -177,7 +283,11 @@ fn take_alias(doc: &mut Document, alias: &str) -> Option<(usize, Option<(usize, 
 /// Общие блоки не теряют чужих имён: `Host a` из папки вырезает `a` из локального `Host a b`, а не весь блок.
 #[uniffi::export]
 pub fn config_merge(local: String, incoming: String) -> String {
-    let mut doc = Document::new(&local);
+    checked_merge(&local, incoming).unwrap_or(local)
+}
+
+fn merge_blocks(local: &str, incoming: String) -> String {
+    let mut doc = Document::new(local);
     let source = Document::new(&incoming);
     let mut seen = HashSet::new();
     let mut cut_any = false;
@@ -236,10 +346,21 @@ pub fn sync_export(
     passphrase: Option<String>,
     dir: String,
 ) -> Result<Vec<String>, CoreError> {
-    let local = local_items(&profile, &paths)?;
-    let mut tombs = tombstones::prepare(&profile, &paths, Path::new(&dir), &local)?;
-    let mut changed = export_inner(profile.clone(), paths.clone(), passphrase, dir.clone())?;
-    tombstones::strip_shared(Path::new(&dir), &mut tombs, &mut changed)?;
+    let items = profile.effective_items();
+    let text = if profile.needs_export_config(&items) {
+        read_config(&paths.config())?.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut present = HashSet::new();
+    let local = collect_items(&profile, &paths, &text, &mut present)?;
+    let mut tombs = tombstones::prepare(&profile, &paths, Path::new(&dir), &local, &present)?;
+    if items.contains(&SyncItem::SshConfig) && has_dead_hosts(&tombs) {
+        let shared = read_config(&Path::new(&dir).join("ssh/config"))?.unwrap_or_default();
+        scoped_dead_hosts(&profile, &shared, &tombs)?;
+    }
+    let mut changed = export_inner(profile.clone(), paths.clone(), passphrase, dir.clone(), text)?;
+    tombstones::strip_shared(&profile, Path::new(&dir), &mut tombs, &mut changed)?;
     // Похороненное остаётся в снимке до импорта: если слияние сорвётся, удаление не потеряется.
     tombstones::save_snapshot(&profile, &paths, &local, &tombs)?;
     Ok(changed)
@@ -250,20 +371,22 @@ fn export_inner(
     paths: SyncPaths,
     passphrase: Option<String>,
     dir: String,
+    config_text: String,
 ) -> Result<Vec<String>, CoreError> {
     let dir = Path::new(&dir);
     let items = profile.effective_items();
     let mut changed = Vec::new();
-    let config_text = fs::read_to_string(paths.config()).unwrap_or_default();
     let hosts: Vec<_> =
         parse_config(config_text.clone()).into_iter().filter(|h| profile.contains(h) && !h.is_git_service()).collect();
     let aliases_set: HashSet<String> = hosts.iter().map(|h| h.alias.clone()).collect();
 
     // Своё добавляется к тому, что уже в папке, а не заменяет её: Mac без хостов не должен обнулить общий файл.
     if items.contains(&SyncItem::SshConfig) {
-        let existing = fs::read_to_string(dir.join("ssh/config")).unwrap_or_default();
+        let existing = read_config(&dir.join("ssh/config"))?.unwrap_or_default();
+        let affected = aliases_set.iter().map(|a| a.to_ascii_lowercase()).collect();
+        validate_host_blocks(&config_text, &affected)?;
         let mine = config_extract(config_text, aliases_set.iter().cloned().collect());
-        let merged = if existing.trim().is_empty() { mine } else { config_merge(existing, mine) };
+        let merged = if existing.trim().is_empty() { mine } else { checked_merge(&existing, mine)? };
         write_if_changed(dir, "ssh/config", merged.as_bytes(), &mut changed)?;
     }
     if items.contains(&SyncItem::Snippets) {
@@ -390,8 +513,9 @@ pub fn sync_import(
     passphrase: Option<String>,
     dir: String,
 ) -> Result<Vec<SyncItem>, CoreError> {
-    let mut changed = import_inner(profile.clone(), paths.clone(), passphrase, dir.clone())?;
-    for item in tombstones::apply_locally(&profile, &paths, Path::new(&dir))? {
+    let tombs = tombstones::load(Path::new(&dir))?;
+    let mut changed = import_inner(profile.clone(), paths.clone(), passphrase, dir, &tombs)?;
+    for item in tombstones::apply_locally(&profile, &paths, &tombs)? {
         if !changed.contains(&item) {
             changed.push(item);
         }
@@ -405,33 +529,40 @@ fn import_inner(
     paths: SyncPaths,
     passphrase: Option<String>,
     dir: String,
+    tombs: &[Tombstone],
 ) -> Result<Vec<SyncItem>, CoreError> {
     let dir = Path::new(&dir);
     let items = profile.effective_items();
     let mut changed = Vec::new();
     // Общий конфиг из репозитория читается и разбирается один раз (Я-2), а не в трёх местах.
-    let incoming_config = fs::read_to_string(dir.join("ssh/config")).ok();
+    let incoming_config =
+        if profile.needs_shared_config(&items) { read_config(&dir.join("ssh/config"))? } else { None };
     let incoming_hosts = incoming_config.clone().map(parse_config).unwrap_or_default();
 
-    if items.contains(&SyncItem::SshConfig) {
-        if let Some(incoming) = incoming_config.clone() {
+    if profile.tracks_local_config(&items) {
+        let merge_hosts = items.contains(&SyncItem::SshConfig) && incoming_config.is_some();
+        #[cfg(target_os = "macos")]
+        let _guard = if merge_hosts { Some(lock_config(&paths)?) } else { None };
+        let local = read_config(&paths.config())?.unwrap_or_default();
+        if items.contains(&SyncItem::SshConfig) && has_dead_hosts(tombs) {
+            scoped_dead_hosts(&profile, &local, tombs)?;
+        }
+        if let Some(incoming) = incoming_config.filter(|_| merge_hosts) {
             // Профиль «группа work» не должен приносить чужие хосты из общего файла.
             let incoming = if profile.scope.all_hosts {
                 incoming
             } else {
-                let wanted: Vec<String> = incoming_hosts
-                    .iter()
-                    .filter(|h| profile.contains(h) && !h.is_git_service())
-                    .map(|h| h.alias.clone())
-                    .collect();
-                config_extract(incoming, wanted)
+                scoped_incoming(&profile, &local, incoming, &incoming_hosts)?
             };
-            let local = fs::read_to_string(paths.config()).unwrap_or_default();
             // UseKeychain с Mac ломает ssh на Windows и Linux — там конфиг получает IgnoreUnknown.
-            let merged = crate::ssh_config::config_for_platform(
-                config_merge(local.clone(), incoming),
-                crate::ssh_config::ConfigPlatform::current(),
-            );
+            let merged = if !profile.scope.all_hosts && incoming.is_empty() {
+                local.clone()
+            } else {
+                crate::ssh_config::config_for_platform(
+                    checked_merge(&local, incoming)?,
+                    crate::ssh_config::ConfigPlatform::current(),
+                )
+            };
             if merged != local {
                 fs::create_dir_all(&paths.ssh)?;
                 // Без копии конфиг не меняем: ошибка бэкапа прерывает импорт.
@@ -1344,6 +1475,10 @@ pub fn folder_sync(
     passphrase: Option<String>,
     folder: String,
 ) -> Result<Vec<SyncItem>, CoreError> {
+    let items = profile.effective_items();
+    if profile.needs_export_config(&items) && !profile.tracks_local_config(&items) {
+        read_config(&paths.config())?;
+    }
     fs::create_dir_all(&folder)?;
     let imported = sync_import(profile.clone(), paths.clone(), passphrase.clone(), folder.clone())?;
     sync_export(profile, paths, passphrase, folder)?;
@@ -1352,7 +1487,36 @@ pub fn folder_sync(
 
 // MARK: - Папка «как в git»
 
-/// Все файлы папки (кроме скрытых, `.icloud`-заглушек и `.git`) — относительные пути через `/`.
+const FOLDER_SSH_CONFIG: &str = "ssh/config";
+const FOLDER_SSH_RECOVERY: &str = ".relaya-recovery/base/ssh/config@";
+
+fn folder_ssh_recovery_path(cached: Option<&[u8]>, local: Option<&str>, shared: Option<&str>) -> String {
+    use sha2::Digest;
+    let mut digest = sha2::Sha256::new();
+    for data in [cached, local.map(str::as_bytes), shared.map(str::as_bytes)] {
+        digest.update([u8::from(data.is_some())]);
+        if let Some(data) = data {
+            digest.update((data.len() as u64).to_le_bytes());
+            digest.update(data);
+        }
+    }
+    format!("{FOLDER_SSH_RECOVERY}{:x}", digest.finalize())
+}
+
+fn reseed_folder_ssh_cache(path: &Path, config: &str) -> Result<(), CoreError> {
+    use std::io::Write;
+    let tmp = path.with_file_name(format!(".config.{}.relaya-tmp", crate::models::new_id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(config.as_bytes());
+    drop(file);
+    let replaced = written.and_then(|()| fs::rename(&tmp, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    replaced.map_err(CoreError::from)
+}
+
+/// Файлы папки без скрытых файлов и SSH-конфига, который читается отдельно.
 fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
         let Ok(entries) = fs::read_dir(dir) else { return };
@@ -1362,11 +1526,15 @@ fn tree(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
                 continue;
             }
             let p = e.path();
+            let Ok(rel) = p.strip_prefix(root) else { continue };
+            if rel == Path::new(FOLDER_SSH_CONFIG) {
+                continue;
+            }
             if p.is_dir() {
                 walk(root, &p, out);
                 continue;
             }
-            if let (Ok(rel), Ok(data)) = (p.strip_prefix(root), fs::read(&p)) {
+            if let Ok(data) = fs::read(&p) {
                 out.insert(
                     rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
                     data,
@@ -1415,12 +1583,81 @@ pub fn folder_sync_merge(
     keep_mine: std::collections::HashMap<String, bool>,
 ) -> Result<SyncOutcome, CoreError> {
     let folder_p = Path::new(&folder);
-    fs::create_dir_all(folder_p)?;
+    let items = profile.effective_items();
+    let local_config = if profile.needs_export_config(&items) { read_config(&paths.config())? } else { None };
+    let shared_config =
+        if profile.needs_shared_config(&items) { read_config(&folder_p.join(FOLDER_SSH_CONFIG))? } else { None };
     let state = Path::new(&paths.support).join("sync").join(&profile.id);
     let base_dir = state.join("base");
-    let theirs = tree(folder_p);
+    let new_profile = !state.try_exists()?;
+    let history_path = base_dir.join(".ssh-history");
+    let tracks_ssh = items.contains(&SyncItem::SshConfig);
+    let mut base_config = None;
+    let mut first_tracking = new_profile;
+    let mut tracked_absence = false;
+    if tracks_ssh {
+        let cached_path = base_dir.join(FOLDER_SSH_CONFIG);
+        base_config = read_config_bytes(&cached_path)?;
+        if base_config.is_none() && !new_profile {
+            match read_config_bytes(&history_path)?.as_deref() {
+                Some(b"never") => first_tracking = true,
+                Some(b"absent") => tracked_absence = true,
+                _ => {}
+            }
+        }
+        if match &base_config {
+            Some(bytes) => std::str::from_utf8(bytes).is_err(),
+            None => !first_tracking && !tracked_absence,
+        } {
+            let path =
+                folder_ssh_recovery_path(base_config.as_deref(), local_config.as_deref(), shared_config.as_deref());
+            return match keep_mine.get(&path) {
+                None => Ok(SyncOutcome::Conflict {
+                    conflicts: vec![SyncConflict {
+                        path,
+                        mine: "Сохранить повреждённую локальную базу и отложить синхронизацию.".into(),
+                        theirs: "Заменить только локальную базу SSH-конфигом из общей папки. \
+                                 Рабочие конфиги не изменятся; затем запустите синхронизацию снова."
+                            .into(),
+                    }],
+                }),
+                Some(true) => Err(CoreError::Io("Локальная база SSH не изменена, синхронизация отложена.".into())),
+                Some(false) => {
+                    let shared = shared_config.as_deref().ok_or_else(|| {
+                        CoreError::Io(
+                            "Восстановите SSH-конфиг в общей папке, прежде чем заменять локальную базу.".into(),
+                        )
+                    })?;
+                    fs::create_dir_all(base_dir.join("ssh"))?;
+                    reseed_folder_ssh_cache(&cached_path, shared)?;
+                    // При выборе восстановления это успех только записи базы, не обмена.
+                    Ok(SyncOutcome::Synced { pulled: false, imported: vec![] })
+                }
+            };
+        }
+    }
+    if keep_mine.keys().any(|path| path.starts_with(FOLDER_SSH_RECOVERY)) {
+        return Err(CoreError::Io(
+            "Восстановление локальной базы SSH больше не требуется; повторите синхронизацию.".into(),
+        ));
+    }
+
+    fs::create_dir_all(folder_p)?;
+    let mut theirs = tree(folder_p);
     // Первая синхронизация: базой считается папка, своё ложится поверх неё (как reset на origin в git).
-    let base = if base_dir.exists() { tree(&base_dir) } else { theirs.clone() };
+    let mut base = if base_dir.exists() { tree(&base_dir) } else { theirs.clone() };
+    if tracks_ssh {
+        if let Some(shared) = shared_config {
+            let shared = shared.into_bytes();
+            if first_tracking {
+                base_config = Some(shared.clone());
+            }
+            theirs.insert(FOLDER_SSH_CONFIG.into(), shared);
+        }
+        if let Some(cached) = base_config {
+            base.insert(FOLDER_SSH_CONFIG.into(), cached);
+        }
+    }
 
     let stage = state.join("stage");
     let _ = fs::remove_dir_all(&stage);
@@ -1435,7 +1672,14 @@ pub fn folder_sync_merge(
         )?;
     }
     sync_export(profile.clone(), paths.clone(), passphrase.clone(), stage.to_string_lossy().into_owned())?;
-    let mine = tree(&stage);
+    let mut mine = tree(&stage);
+    if tracks_ssh {
+        // Без общего предка-файла пустая выгрузка области не добавляет ssh/config.
+        if let Some(staged) = read_config(&stage.join(FOLDER_SSH_CONFIG))?.filter(|s| !tracked_absence || !s.is_empty())
+        {
+            mine.insert(FOLDER_SSH_CONFIG.into(), staged.into_bytes());
+        }
+    }
     let _ = fs::remove_dir_all(&stage);
 
     let mut result = std::collections::BTreeMap::new();
@@ -1444,7 +1688,9 @@ pub fn folder_sync_merge(
     for name in names {
         let (m, t, b) = (mine.get(name), theirs.get(name), base.get(name));
         let merged_tombs;
-        let pick = if m == t || t == b {
+        // После удаления оставшийся локальный хост нельзя автоматически вернуть в пока ещё пустую папку.
+        let confirm_recreation = tracked_absence && name == FOLDER_SSH_CONFIG && t.is_none() && m.is_some();
+        let pick = if m == t || (t == b && !confirm_recreation) {
             m
         } else if m == b {
             t
@@ -1474,12 +1720,38 @@ pub fn folder_sync_merge(
     }
 
     let pushed = result.iter().any(|(k, v)| theirs.get(k) != Some(v));
+    if tracks_ssh {
+        match fs::remove_file(&history_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     put_tree(folder_p, &result)?;
     let imported = sync_import(profile, paths, passphrase, folder.clone())?;
     // Пришло чужое: файл папки не совпал со своим или что-то влилось в локальные файлы (первая синхронизация).
     let pulled = !imported.is_empty() || result.iter().any(|(k, v)| mine.get(k) != Some(v));
-    let _ = fs::remove_dir_all(&base_dir);
+    if tracks_ssh {
+        match fs::remove_dir_all(&base_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        for stale in base.keys().filter(|name| !result.contains_key(*name)) {
+            match fs::remove_file(base_dir.join(stale)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     put_tree(&base_dir, &result)?;
+    if tracks_ssh && !result.contains_key(FOLDER_SSH_CONFIG) {
+        write_atomic(&history_path, b"absent")?;
+    } else if !tracks_ssh && new_profile {
+        write_atomic(&history_path, b"never")?;
+    }
     Ok(if pulled || pushed || !imported.is_empty() {
         SyncOutcome::Synced { pulled, imported }
     } else {
@@ -1554,6 +1826,697 @@ mod tests {
             ),
             "Host a b\n    User z\n\nHost m\n    User m\n"
         );
+    }
+
+    #[test]
+    fn regression_layered_alias_import_is_read_only() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let layered = "# relaya: group=homelab-local\nHost lab-box\n    HostName 192.0.2.10\n    User admin\n\nHost lab-box 192.0.2.10\n    KexAlgorithms ^mlkem768x25519-sha256\n";
+        fs::create_dir(remote.path().join("ssh")).unwrap();
+        fs::write(remote.path().join("ssh/config"), layered).unwrap();
+        fs::write(local.path().join("config"), CONFIG).unwrap();
+        let result =
+            sync_import(sync_new_profile("all".into()), paths(local.path()), None, remote.path().display().to_string());
+        assert_eq!(fs::read_to_string(local.path().join("config")).unwrap(), CONFIG);
+        assert!(result.is_err());
+        assert!(!local.path().join("config.bak").exists());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn darwin_directory_lock_interoperates_in_both_process_orders() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let script = "import os,sys\ntry: fd=os.open(sys.argv[1], os.O_RDONLY|os.O_DIRECTORY|os.O_EXLOCK|os.O_NONBLOCK|os.O_CLOEXEC)\nexcept BlockingIOError: sys.exit(42)\nprint('locked', flush=True)\nsys.stdin.read()";
+        let child = || {
+            let mut cmd = Command::new("/usr/bin/python3");
+            cmd.args(["-c", script]).arg(tmp.path()).stdin(Stdio::piped()).stdout(Stdio::piped());
+            cmd
+        };
+        let guard = lock_config(&paths(tmp.path())).unwrap();
+        assert_eq!(child().output().unwrap().status.code(), Some(42));
+        drop(guard);
+        let mut other = child().spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(other.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line, "locked\n");
+        let dir = fs::File::open(tmp.path()).unwrap();
+        assert!(matches!(dir.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        dir.try_lock().unwrap();
+    }
+
+    #[test]
+    fn scoped_ip_export_rejects_duplicate_sibling_after_match() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let text = "Host lab-box\n    User admin\nMatch originalhost other\n    User other\nHost lab-box 192.0.2.10\n    Port 2222\n";
+        fs::write(local.path().join("config"), text).unwrap();
+        let mut profile = sync_new_profile("ip".into());
+        profile.scope = SyncScope { all_hosts: false, groups: vec![], hosts: vec!["192.0.2.10".into()] };
+        assert!(sync_export(profile, paths(local.path()), None, remote.path().display().to_string()).is_err());
+        assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn quoted_shared_alias_refuses_affected_writes_only() {
+        let local = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let text =
+            "Host box\n    User first\nHost \"box\" '192.0.2.10'\n    Port 2202\nHost other\n    User preserve\n";
+        fs::write(local.path().join("config"), text).unwrap();
+        fs::write(local.path().join("config.bak"), "prior backup").unwrap();
+        fs::create_dir(repo.path().join("ssh")).unwrap();
+        fs::write(repo.path().join("ssh/config"), "Host 192.0.2.10\n    User changed\n").unwrap();
+        let profile = sync_new_profile("all".into());
+        assert!(sync_import(profile.clone(), paths(local.path()), None, repo.path().display().to_string()).is_err());
+        assert_eq!(fs::read_to_string(local.path().join("config")).unwrap(), text);
+        assert_eq!(fs::read_to_string(local.path().join("config.bak")).unwrap(), "prior backup");
+        let mut doc = Document::new(text);
+        let mut host = parse_config(text.to_owned()).remove(0);
+        host.user = Some("new".into());
+        assert!(doc.upsert(&host, Some("box")).is_err());
+        assert!(doc.remove("box").is_err());
+        assert!(crate::ssh_config::config_set_meta(
+            text.into(),
+            "192.0.2.10".into(),
+            Some("change".into()),
+            vec![],
+            None,
+            None,
+            false
+        )
+        .is_err());
+        assert_eq!(doc.text(), text);
+        assert!(checked_merge(text, "Host other\n    User changed\n".into())
+            .unwrap()
+            .starts_with("Host box\n    User first\nHost \"box\" '192.0.2.10'\n    Port 2202\n"));
+        let simple =
+            checked_merge("Host \"box\" 'second'\n    User original\n", "Host box\n    User new\n".into()).unwrap();
+        assert!(simple.contains("Host second\n    User original\n") && simple.contains("Host box\n    User new\n"));
+    }
+
+    #[test]
+    fn out_of_scope_host_tombstone_does_not_block_import() {
+        let local = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let text = "# relaya: group=work\nHost web\n    User original\nHost lab-box\n    User first\nHost \"lab-box\" peer\n    Port 2202\n";
+        fs::write(local.path().join("config"), text).unwrap();
+        fs::create_dir(repo.path().join("ssh")).unwrap();
+        fs::create_dir(repo.path().join("relaya")).unwrap();
+        fs::write(repo.path().join("ssh/config"), "# relaya: group=work\nHost web\n    User changed\n").unwrap();
+        fs::write(
+            repo.path().join(tombstones::FILE),
+            r#"[{"kind":"host","key":"lab-box","machine":"fixture","deletedAt":"2026-12-01T00:00:00.000Z"}]"#,
+        )
+        .unwrap();
+        let mut p = sync_new_profile("all".into());
+        assert!(sync_import(p.clone(), paths(local.path()), None, repo.path().display().to_string()).is_err());
+        assert_eq!(fs::read_to_string(local.path().join("config")).unwrap(), text);
+        p.scope = SyncScope { all_hosts: false, groups: vec!["work".into()], hosts: vec![] };
+        sync_import(p.clone(), paths(local.path()), None, repo.path().display().to_string()).unwrap();
+        let after = fs::read_to_string(local.path().join("config")).unwrap();
+        assert!(
+            after.contains("User changed")
+                && after.ends_with("Host lab-box\n    User first\nHost \"lab-box\" peer\n    Port 2202\n")
+        );
+        assert_eq!(fs::read_to_string(local.path().join("config.bak")).unwrap(), text);
+        fs::write(repo.path().join("ssh/config"), &after).unwrap();
+        sync_export(p, paths(local.path()), None, repo.path().display().to_string()).unwrap();
+        let shared = fs::read_to_string(repo.path().join("ssh/config")).unwrap();
+        assert!(shared.ends_with("Host lab-box\n    User first\nHost \"lab-box\" peer\n    Port 2202\n"));
+    }
+
+    #[test]
+    fn unreadable_config_is_not_an_empty_merge_source() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        fs::create_dir(remote.path().join("ssh")).unwrap();
+        fs::write(remote.path().join("ssh/config"), CONFIG).unwrap();
+        fs::write(local.path().join("config"), [0xff]).unwrap();
+        let p = sync_new_profile("all".into());
+        assert!(sync_import(p.clone(), paths(local.path()), None, remote.path().display().to_string()).is_err());
+        assert!(sync_export(p, paths(local.path()), None, remote.path().display().to_string()).is_err());
+        assert_eq!(fs::read(local.path().join("config")).unwrap(), [0xff]);
+        assert_eq!(fs::read_to_string(remote.path().join("ssh/config")).unwrap(), CONFIG);
+        assert!(!local.path().join("config.bak").exists());
+    }
+
+    #[test]
+    fn snippets_exchange_and_tombstones_ignore_opaque_ssh_config() {
+        let (a, shared, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = shared.path().display().to_string();
+        let mut profile = sync_new_profile("snippets".into());
+        profile.items = vec![SyncItem::Snippets];
+        let snippets: Vec<Snippet> = ["keep", "remove"]
+            .into_iter()
+            .map(|id| Snippet { id: id.into(), name: id.into(), command: "true".into(), tags: vec![] })
+            .collect();
+        let a_config = a.path().join("config");
+        let b_config = b.path().join("config");
+        let shared_config = shared.path().join("ssh/config");
+        fs::create_dir(shared_config.parent().unwrap()).unwrap();
+        for path in [&a_config, &b_config, &shared_config] {
+            fs::write(path, [0xff]).unwrap();
+        }
+        fs::create_dir(shared.path().join("relaya")).unwrap();
+        let deleted_at =
+            (chrono::Utc::now() + chrono::Duration::minutes(1)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let tombs = shared.path().join(tombstones::FILE);
+        let host_tomb = Tombstone {
+            kind: "host".into(),
+            key: "web".into(),
+            deleted_at: deleted_at.clone(),
+            machine: "fixture".into(),
+            revived_at: None,
+            raw_deleted_at: deleted_at,
+        };
+        fs::write(&tombs, encode_sorted(&[&host_tomb])).unwrap();
+        fs::write(a.path().join("snippets.json"), encode_sorted(&snippets)).unwrap();
+        assert!(sync_export(profile.clone(), paths(a.path()), None, dir.clone())
+            .unwrap()
+            .contains(&"relaya/snippets.json".into()));
+        assert_eq!(sync_import(profile.clone(), paths(b.path()), None, dir.clone()).unwrap(), [SyncItem::Snippets]);
+        assert_eq!(fs::read(b.path().join("snippets.json")).unwrap(), encode_sorted(&snippets).as_bytes());
+        let snippet_tomb = Tombstone { kind: "snippet".into(), key: "remove".into(), ..host_tomb.clone() };
+        fs::write(&tombs, encode_sorted(&[host_tomb, snippet_tomb])).unwrap();
+        assert_eq!(sync_import(profile.clone(), paths(b.path()), None, dir.clone()).unwrap(), [SyncItem::Snippets]);
+        assert_eq!(fs::read(b.path().join("snippets.json")).unwrap(), encode_sorted(&[&snippets[0]]).as_bytes());
+        folder_sync(profile.clone(), paths(b.path()), None, dir.clone()).unwrap();
+        folder_sync_merge(profile, paths(b.path()), None, dir, Default::default()).unwrap();
+        for path in [&a_config, &b_config, &shared_config] {
+            assert_eq!(fs::read(path).unwrap(), [0xff]);
+            assert!(!path.with_extension("bak").exists());
+        }
+    }
+
+    #[test]
+    fn invalid_config_required_for_import_snapshot_fails_before_snippets() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut profile = sync_new_profile("hosts and snippets".into());
+        profile.items = vec![SyncItem::SshConfig, SyncItem::Snippets];
+        fs::write(local.path().join("config"), [0xff]).unwrap();
+        fs::write(local.path().join("config.bak"), b"previous").unwrap();
+        fs::create_dir(shared.path().join("relaya")).unwrap();
+        fs::write(
+            shared.path().join("relaya/snippets.json"),
+            br#"[{"id":"new","name":"new","command":"true","tags":[]}]"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            sync_import(profile, paths(local.path()), None, shared.path().display().to_string()),
+            Err(CoreError::Io(_))
+        ));
+        assert!(!local.path().join("snippets.json").exists());
+        assert!(!local.path().join("sync").exists());
+        assert_eq!(fs::read(local.path().join("config")).unwrap(), [0xff]);
+        assert_eq!(fs::read(local.path().join("config.bak")).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn invalid_shared_config_required_for_hosts_fails_before_writes() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = shared.path().display().to_string();
+        let profile = sync_new_profile("hosts and snippets".into());
+        let local_config = local.path().join("config");
+        let shared_config = shared.path().join("ssh/config");
+        let local_snippets = local.path().join("snippets.json");
+        let shared_snippets = shared.path().join("relaya/snippets.json");
+        let new_snippet = br#"[{"id":"new","name":"new","command":"true","tags":[]}]"#;
+        fs::create_dir(shared_config.parent().unwrap()).unwrap();
+        fs::create_dir(shared_snippets.parent().unwrap()).unwrap();
+        fs::write(&local_config, CONFIG).unwrap();
+        fs::write(&shared_config, [0xff]).unwrap();
+        fs::write(&shared_snippets, new_snippet).unwrap();
+        assert!(matches!(sync_import(profile.clone(), paths(local.path()), None, dir.clone()), Err(CoreError::Io(_))));
+        assert!(!local_snippets.exists());
+        fs::write(&local_snippets, b"[]").unwrap();
+        assert!(matches!(sync_export(profile.clone(), paths(local.path()), None, dir.clone()), Err(CoreError::Io(_))));
+        assert!(matches!(
+            folder_sync_merge(profile, paths(local.path()), None, dir, Default::default()),
+            Err(CoreError::Io(_))
+        ));
+        assert_eq!(fs::read(&local_config).unwrap(), CONFIG.as_bytes());
+        assert_eq!(fs::read(&shared_config).unwrap(), [0xff]);
+        assert_eq!(fs::read(&shared_snippets).unwrap(), new_snippet);
+        assert!(!local_config.with_extension("bak").exists());
+        assert!(!local.path().join("sync").exists());
+    }
+
+    #[test]
+    fn folder_snippets_only_does_not_seed_ssh_before_same_profile_enables_hosts() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = shared.path().display().to_string();
+        let mut profile = sync_new_profile("same profile".into());
+        profile.items = vec![SyncItem::Snippets];
+        let base_config = local.path().join("sync").join(&profile.id).join("base/ssh/config");
+        let shared_config = shared.path().join("ssh/config");
+        let local_config = local.path().join("config");
+        let snippet =
+            encode_sorted(&[Snippet { id: "new".into(), name: "new".into(), command: "true".into(), tags: vec![] }]);
+        fs::create_dir(shared_config.parent().unwrap()).unwrap();
+        fs::write(&shared_config, [0xff]).unwrap();
+        fs::write(local.path().join("snippets.json"), &snippet).unwrap();
+        assert!(matches!(
+            folder_sync_merge(profile.clone(), paths(local.path()), None, dir.clone(), Default::default()).unwrap(),
+            SyncOutcome::Synced { .. }
+        ));
+        assert_eq!(fs::read(shared.path().join("relaya/snippets.json")).unwrap(), snippet.as_bytes());
+        assert_eq!(fs::read(&shared_config).unwrap(), [0xff]);
+        assert!(!base_config.exists());
+        assert!(!local_config.exists());
+
+        fs::write(&shared_config, CONFIG).unwrap();
+        profile.items.push(SyncItem::SshConfig);
+        assert!(matches!(
+            folder_sync_merge(profile, paths(local.path()), None, dir, Default::default()).unwrap(),
+            SyncOutcome::Synced { imported, .. } if imported.contains(&SyncItem::SshConfig)
+        ));
+        assert!(fs::read_to_string(local_config).unwrap().contains("Host web"));
+        assert_eq!(fs::read(base_config).unwrap(), fs::read(shared_config).unwrap());
+    }
+
+    #[test]
+    fn folder_snippets_only_preserves_tracked_baseline_when_shared_ssh_is_deleted() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = shared.path().display().to_string();
+        let mut profile = sync_new_profile("tracked then snippets".into());
+        profile.items = vec![SyncItem::SshConfig, SyncItem::Snippets];
+        let base_config = local.path().join("sync").join(&profile.id).join("base/ssh/config");
+        let shared_config = shared.path().join("ssh/config");
+        let local_config = local.path().join("config");
+        fs::write(&local_config, "Host web\n    HostName tracked\n").unwrap();
+        folder_sync_merge(profile.clone(), paths(local.path()), None, dir.clone(), Default::default()).unwrap();
+        let baseline = fs::read(&base_config).unwrap();
+
+        profile.items = vec![SyncItem::Snippets];
+        fs::write(&shared_config, [0xff]).unwrap();
+        folder_sync_merge(profile.clone(), paths(local.path()), None, dir.clone(), Default::default()).unwrap();
+        assert_eq!(fs::read(&shared_config).unwrap(), [0xff]);
+        assert_eq!(fs::read(&base_config).unwrap(), baseline);
+        fs::remove_file(&shared_config).unwrap();
+        folder_sync_merge(profile.clone(), paths(local.path()), None, dir.clone(), Default::default()).unwrap();
+        assert!(!shared_config.exists());
+        assert_eq!(fs::read(&base_config).unwrap(), baseline);
+
+        profile.items.push(SyncItem::SshConfig);
+        folder_sync_merge(profile, paths(local.path()), None, dir, Default::default()).unwrap();
+        assert!(!shared_config.exists());
+        assert!(!base_config.exists());
+    }
+
+    #[test]
+    fn folder_empty_scope_after_ssh_deletion_keeps_syncing_desktops() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut p = sync_new_profile("work".into());
+        p.scope = SyncScope { all_hosts: false, groups: vec!["work".into()], hosts: vec![] };
+        p.items = vec![SyncItem::SshConfig, SyncItem::Desktops];
+        let merge = || {
+            folder_sync_merge(
+                p.clone(),
+                paths(local.path()),
+                None,
+                shared.path().display().to_string(),
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let base = local.path().join("sync").join(&p.id).join("base");
+        let remote = shared.path().join("ssh/config");
+        let config = local.path().join("config");
+        let backup = local.path().join("config.bak");
+        let outside = "# relaya: group=home\r\nHost outside\r\n    User untouched";
+        fs::write(&config, outside).unwrap();
+        fs::write(&backup, b"previous backup").unwrap();
+
+        assert!(matches!(merge(), SyncOutcome::Synced { .. }));
+        assert_eq!(fs::read(&remote).unwrap(), b"");
+        assert_eq!(fs::read(base.join("ssh/config")).unwrap(), b"");
+        fs::remove_file(&remote).unwrap();
+        assert!(!matches!(merge(), SyncOutcome::Conflict { .. }));
+        assert_eq!(fs::read(base.join(".ssh-history")).unwrap(), b"absent");
+
+        for name in ["first edit", "second edit"] {
+            let desktop = serde_json::json!([{"id":"desk","name":name,"kind":"vnc","address":"127.0.0.1",
+                "port":5900,"user":"test","fullScreen":false,"group":"work"}]);
+            fs::write(local.path().join("desktops.json"), desktop.to_string()).unwrap();
+            let outcome = merge();
+            assert!(matches!(outcome, SyncOutcome::Synced { .. }), "{outcome:?}");
+            let published = fs::read(shared.path().join("relaya/desktops.json")).unwrap();
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&published).unwrap(), desktop);
+            assert_eq!(merge(), SyncOutcome::UpToDate);
+            assert!(!remote.exists() && !base.join("ssh/config").exists());
+            assert_eq!(fs::read(base.join(".ssh-history")).unwrap(), b"absent");
+            assert_eq!(fs::read(&config).unwrap(), outside.as_bytes());
+            assert_eq!(fs::read(&backup).unwrap(), b"previous backup");
+        }
+
+        fs::write(&remote, b"").unwrap();
+        assert!(!matches!(merge(), SyncOutcome::Conflict { .. }));
+        assert_eq!(fs::read(&remote).unwrap(), b"");
+        assert_eq!(fs::read(base.join("ssh/config")).unwrap(), b"");
+        assert!(!base.join(".ssh-history").exists());
+    }
+
+    #[test]
+    fn folder_recreated_shared_host_conflicts_after_tracked_deletion() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut p = sync_new_profile("recreated".into());
+        p.items = vec![SyncItem::SshConfig];
+        let merge = || {
+            folder_sync_merge(
+                p.clone(),
+                paths(local.path()),
+                None,
+                shared.path().display().to_string(),
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let config = local.path().join("config");
+        let backup = local.path().join("config.bak");
+        let cached = local.path().join("sync").join(&p.id).join("base/ssh/config");
+        let remote = shared.path().join("ssh/config");
+        let retained = "Host web\n    HostName retained\n";
+        let recovered = "Host web\n    HostName recovered\n";
+        fs::write(&config, retained).unwrap();
+        merge();
+        assert_eq!(fs::read(&remote).unwrap(), fs::read(&cached).unwrap());
+        fs::write(&backup, b"previous backup").unwrap();
+        fs::remove_file(&remote).unwrap();
+        merge();
+        assert!(!cached.exists() && !remote.exists());
+        assert!(matches!(merge(), SyncOutcome::Conflict { .. }));
+        assert!(!remote.exists());
+        fs::write(&remote, recovered).unwrap();
+        let outcome = merge();
+        assert_eq!(fs::read_to_string(&remote).unwrap(), recovered);
+        assert_eq!(fs::read_to_string(&config).unwrap(), retained);
+        assert_eq!(fs::read(&backup).unwrap(), b"previous backup");
+        assert!(!cached.exists());
+        assert!(matches!(outcome, SyncOutcome::Conflict { conflicts } if conflicts.len() == 1
+            && conflicts[0].path == "ssh/config" && conflicts[0].mine.contains("HostName retained")
+            && conflicts[0].theirs.contains("HostName recovered")));
+    }
+
+    #[test]
+    fn folder_missing_established_base_requires_explicit_cache_only_reseed() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut p = sync_new_profile("lost base".into());
+        p.items = vec![SyncItem::SshConfig];
+        let dir = shared.path().display().to_string();
+        let merge =
+            |p: &SyncProfile, choices| folder_sync_merge(p.clone(), paths(local.path()), None, dir.clone(), choices);
+        let config = local.path().join("config");
+        let backup = local.path().join("config.bak");
+        let remote = shared.path().join("ssh/config");
+        let state = local.path().join("sync").join(&p.id);
+        let base = state.join("base");
+        let retained = "Host box\n    User retained\n";
+        let recovered = "Host box\n    User recovered\n";
+        fs::write(&config, retained).unwrap();
+        merge(&p, Default::default()).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+        p.items = vec![SyncItem::Snippets];
+        merge(&p, Default::default()).unwrap();
+        p.items = vec![SyncItem::SshConfig];
+        fs::write(&remote, recovered).unwrap();
+        fs::write(&backup, b"existing").unwrap();
+        let live_unchanged = || {
+            assert_eq!(fs::read_to_string(&config).unwrap(), retained);
+            assert_eq!(fs::read_to_string(&remote).unwrap(), recovered);
+            assert_eq!(fs::read(&backup).unwrap(), b"existing");
+        };
+        let SyncOutcome::Conflict { conflicts } = merge(&p, Default::default()).unwrap() else {
+            panic!("expected recovery")
+        };
+        let path = &conflicts[0].path;
+        assert!(path.starts_with(FOLDER_SSH_RECOVERY));
+        assert!(matches!(merge(&p, [(path.clone(), true)].into()), Err(CoreError::Io(_))));
+        for choice in ["ssh/config", ".relaya-recovery/base/ssh/config@stale"] {
+            assert!(matches!(merge(&p, [(choice.to_owned(), false)].into()), Ok(SyncOutcome::Conflict { .. })));
+        }
+        live_unchanged();
+        assert!(!base.join("ssh").exists());
+        assert!(!state.join("stage").exists());
+        assert_eq!(
+            merge(&p, [(path.clone(), false)].into()).unwrap(),
+            SyncOutcome::Synced { pulled: false, imported: vec![] }
+        );
+        live_unchanged();
+        assert_eq!(fs::read_to_string(base.join("ssh/config")).unwrap(), recovered);
+    }
+
+    #[test]
+    fn folder_legacy_ssh_cache_recovery_only_reseeds_the_baseline() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = shared.path().display().to_string();
+        let mut profile = sync_new_profile("work".into());
+        profile.items = vec![SyncItem::SshConfig];
+        profile.scope = SyncScope { all_hosts: false, groups: vec!["work".into()], hosts: vec![] };
+        let state = local.path().join("sync").join(&profile.id);
+        let base_config = state.join("base/ssh/config");
+        let shared_config = shared.path().join("ssh/config");
+        let local_config = local.path().join("config");
+        let backup = local.path().join("config.bak");
+        let snapshot = state.join("base/relaya/untouched");
+        let inside = "# relaya: group=work\nHost web\n    User work\n";
+        let outside_local = "# relaya: group=home\nHost local-only\n    User local\n";
+        let outside_shared = "# relaya: group=other\nHost shared-only\n    User shared\n";
+        let live_local = format!("{inside}\n{outside_local}");
+        let live_shared = format!("{inside}\n{outside_shared}");
+        fs::create_dir_all(base_config.parent().unwrap()).unwrap();
+        fs::create_dir(snapshot.parent().unwrap()).unwrap();
+        fs::create_dir(shared_config.parent().unwrap()).unwrap();
+        fs::write(&base_config, [0xff]).unwrap();
+        fs::write(&local_config, &live_local).unwrap();
+        fs::write(&shared_config, &live_shared).unwrap();
+        fs::write(&backup, b"prior backup").unwrap();
+        fs::write(&snapshot, b"prior state").unwrap();
+
+        let merge = |choice: Option<(&str, bool)>| {
+            let choices = choice.map(|(path, mine)| (path.to_owned(), mine)).into_iter().collect();
+            folder_sync_merge(profile.clone(), paths(local.path()), None, dir.clone(), choices)
+        };
+        let unchanged = |expected_shared: &[u8]| {
+            assert_eq!(fs::read(&local_config).unwrap(), live_local.as_bytes());
+            assert_eq!(fs::read(&shared_config).unwrap(), expected_shared);
+            assert_eq!(fs::read(&backup).unwrap(), b"prior backup");
+            assert_eq!(fs::read(&snapshot).unwrap(), b"prior state");
+            assert_eq!(fs::read_dir(base_config.parent().unwrap()).unwrap().count(), 1);
+            assert!(!state.join("stage").exists());
+        };
+        let SyncOutcome::Conflict { conflicts } = merge(Some(("ssh/config", false))).unwrap() else {
+            panic!("expected cache recovery, not an ordinary SSH conflict")
+        };
+        assert_eq!(conflicts.len(), 1);
+        let recovery_path = &conflicts[0].path;
+        assert!(recovery_path.starts_with(".relaya-recovery/base/ssh/config@"));
+        assert!(conflicts[0].mine.contains("отложить"));
+        assert!(conflicts[0].theirs.contains("локальную базу"));
+        unchanged(live_shared.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), [0xff]);
+
+        assert!(matches!(
+            merge(Some((recovery_path, true))),
+            Err(CoreError::Io(message)) if message.contains("отложена")
+        ));
+        unchanged(live_shared.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), [0xff]);
+        fs::write(&shared_config, [0xfe]).unwrap();
+        assert!(matches!(merge(Some((recovery_path, false))), Err(CoreError::Io(_))));
+        unchanged(&[0xfe]);
+        assert_eq!(fs::read(&base_config).unwrap(), [0xff]);
+
+        let changed_shared = live_shared.replace("User work", "User newer");
+        fs::write(&shared_config, &changed_shared).unwrap();
+        let SyncOutcome::Conflict { conflicts } = merge(Some((recovery_path, false))).unwrap() else {
+            panic!("a changed shared config must need a new recovery choice")
+        };
+        assert_ne!(&conflicts[0].path, recovery_path);
+        unchanged(changed_shared.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), [0xff]);
+        fs::remove_file(&shared_config).unwrap();
+        let SyncOutcome::Conflict { conflicts } = merge(Some((recovery_path, false))).unwrap() else {
+            panic!("a removed shared config must need a new recovery choice")
+        };
+        assert!(matches!(merge(Some((&conflicts[0].path, false))), Err(CoreError::Io(_))));
+        assert!(!shared_config.exists());
+        assert_eq!(fs::read(&local_config).unwrap(), live_local.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), [0xff]);
+        fs::write(&shared_config, &live_shared).unwrap();
+
+        fs::write(&local_config, outside_local).unwrap();
+        let SyncOutcome::Conflict { conflicts } = merge(Some((recovery_path, false))).unwrap() else {
+            panic!("a changed local config must need a new recovery choice")
+        };
+        assert_ne!(&conflicts[0].path, recovery_path);
+        assert_eq!(fs::read(&local_config).unwrap(), outside_local.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), [0xff]);
+        fs::write(&local_config, &live_local).unwrap();
+
+        fs::write(&base_config, [0xfe]).unwrap();
+        let SyncOutcome::Conflict { conflicts } = merge(Some((recovery_path, false))).unwrap() else {
+            panic!("a changed cached config must need a new recovery choice")
+        };
+        assert_ne!(&conflicts[0].path, recovery_path);
+        unchanged(live_shared.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), [0xfe]);
+        fs::write(&base_config, [0xff]).unwrap();
+
+        assert_eq!(
+            merge(Some((recovery_path, false))).unwrap(),
+            SyncOutcome::Synced { pulled: false, imported: vec![] }
+        );
+        unchanged(live_shared.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), live_shared.as_bytes());
+
+        let changed_local = live_local.replace("User work", "User edited");
+        fs::write(&local_config, &changed_local).unwrap();
+        assert!(matches!(merge(Some((recovery_path, false))), Err(CoreError::Io(_))));
+        assert_eq!(fs::read(&local_config).unwrap(), changed_local.as_bytes());
+        assert_eq!(fs::read(&shared_config).unwrap(), live_shared.as_bytes());
+        assert_eq!(fs::read(&base_config).unwrap(), live_shared.as_bytes());
+        assert!(matches!(merge(None).unwrap(), SyncOutcome::Synced { .. }));
+        assert_eq!(fs::read(&local_config).unwrap(), changed_local.as_bytes());
+        let exchanged = fs::read_to_string(&shared_config).unwrap();
+        assert!(exchanged.contains("User edited"));
+        assert!(exchanged.contains(outside_shared));
+        assert!(!exchanged.contains("local-only"));
+    }
+
+    #[test]
+    fn folder_ssh_cache_read_failure_is_not_recoverable_utf8_conflict() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let profile = sync_new_profile("unreadable cache".into());
+        let state = local.path().join("sync").join(&profile.id);
+        let base_config = state.join("base/ssh/config");
+        let sentinel = base_config.join("sentinel");
+        fs::create_dir_all(&base_config).unwrap();
+        fs::write(&sentinel, b"preserve").unwrap();
+        let choices = [(".relaya-recovery/base/ssh/config@stale".to_owned(), false)].into();
+        assert!(matches!(
+            folder_sync_merge(profile, paths(local.path()), None, shared.path().display().to_string(), choices),
+            Err(CoreError::Io(message)) if message.contains("base/ssh/config")
+        ));
+        assert_eq!(fs::read(sentinel).unwrap(), b"preserve");
+        assert!(!state.join("stage").exists());
+        assert!(!shared.path().join("ssh").exists());
+        assert!(!local.path().join("config").exists());
+    }
+
+    #[test]
+    fn key_import_needs_shared_config_only_for_scoped_profiles() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = shared.path().display().to_string();
+        fs::create_dir(shared.path().join("ssh")).unwrap();
+        fs::create_dir(shared.path().join("keys")).unwrap();
+        fs::write(local.path().join("config"), [0xff]).unwrap();
+        fs::write(shared.path().join("ssh/config"), [0xfe]).unwrap();
+        fs::write(
+            shared.path().join("keys/id_test.relaya-key"),
+            key_encrypt(b"test key".to_vec(), "pw".into(), MIN_ROUNDS),
+        )
+        .unwrap();
+        let mut profile = sync_new_profile("keys".into());
+        profile.items = vec![SyncItem::Keys];
+        let pass = Some("pw".into());
+        let mut scoped = profile.clone();
+        scoped.scope = SyncScope { all_hosts: false, groups: vec!["work".into()], hosts: vec![] };
+        assert!(matches!(sync_import(scoped, paths(local.path()), pass.clone(), dir.clone()), Err(CoreError::Io(_))));
+        assert!(!local.path().join("id_test").exists());
+        assert!(!local.path().join("sync").exists());
+        assert!(matches!(
+            sync_export(profile.clone(), paths(local.path()), pass.clone(), dir.clone()),
+            Err(CoreError::Io(_))
+        ));
+        assert!(!local.path().join("sync").exists());
+        assert_eq!(sync_import(profile, paths(local.path()), pass, dir).unwrap(), [SyncItem::Keys]);
+        assert_eq!(fs::read(local.path().join("id_test")).unwrap(), b"test key");
+        assert_eq!(fs::read(local.path().join("config")).unwrap(), [0xff]);
+        assert_eq!(fs::read(shared.path().join("ssh/config")).unwrap(), [0xfe]);
+        assert!(!local.path().join("config.bak").exists());
+    }
+
+    #[test]
+    fn scoped_import_skips_alias_with_only_outside_occurrences_before_validation() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = shared.path().display().to_string();
+        let local_config = local.path().join("config");
+        let backup = local.path().join("config.bak");
+        let shared_config = shared.path().join("ssh/config");
+        let safe = "# relaya: group=work\nHost safe\n    User old\n";
+        let outside = "# relaya: group=home\nHost moving\n    User home\n\nHost \"MOVING\" peer\n    UseKeychain yes\n";
+        let original = format!("{safe}\n{outside}");
+        let incoming = "# relaya: group=work\nHost moving\n    User remote\n";
+        fs::create_dir(shared_config.parent().unwrap()).unwrap();
+        fs::write(&local_config, &original).unwrap();
+        fs::write(&backup, b"prior backup").unwrap();
+        fs::write(&shared_config, incoming).unwrap();
+        let mut profile = sync_new_profile("work".into());
+        profile.items = vec![SyncItem::SshConfig];
+        profile.scope = SyncScope { all_hosts: false, groups: vec!["work".into()], hosts: vec![] };
+        assert!(sync_import(profile.clone(), paths(local.path()), None, dir.clone()).unwrap().is_empty());
+        assert_eq!(fs::read(&local_config).unwrap(), original.as_bytes());
+        assert_eq!(fs::read(&backup).unwrap(), b"prior backup");
+
+        let safe = safe.replace("User old", "User new");
+        fs::write(&shared_config, format!("{incoming}\n{safe}")).unwrap();
+        assert_eq!(sync_import(profile, paths(local.path()), None, dir).unwrap(), [SyncItem::SshConfig]);
+        let expected = crate::ssh_config::config_for_platform(
+            format!("{safe}\n{outside}"),
+            crate::ssh_config::ConfigPlatform::current(),
+        );
+        assert_eq!(fs::read(&local_config).unwrap(), expected.as_bytes());
+        assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn scoped_import_refuses_alias_with_mixed_occurrences_before_writes() {
+        let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let local_config = local.path().join("config");
+        let backup = local.path().join("config.bak");
+        let shared_config = shared.path().join("ssh/config");
+        let original =
+            b"# relaya: group=work\r\nHost moving\r\n    User work\r\n\r\nHost \"MOVING\" peer\r\n    User home";
+        fs::create_dir(shared_config.parent().unwrap()).unwrap();
+        fs::write(&local_config, original).unwrap();
+        fs::write(&backup, b"prior backup").unwrap();
+        fs::write(&shared_config, "# relaya: group=work\nHost moving\n    User remote\n").unwrap();
+        let mut profile = sync_new_profile("work".into());
+        profile.items = vec![SyncItem::SshConfig];
+        profile.scope = SyncScope { all_hosts: false, groups: vec!["work".into()], hosts: vec![] };
+        assert!(matches!(
+            sync_import(profile, paths(local.path()), None, shared.path().display().to_string()),
+            Err(CoreError::Io(_))
+        ));
+        assert_eq!(fs::read(&local_config).unwrap(), original);
+        assert_eq!(fs::read(&backup).unwrap(), b"prior backup");
+        assert!(!local.path().join("sync").exists());
+    }
+
+    #[test]
+    fn regression_group_move_is_not_a_deletion() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let before =
+            "# relaya: group=work\nHost remaining\n    User a\n\n# relaya: group=work\nHost moving\n    User b\n";
+        let mut profile = sync_new_profile("work".into());
+        profile.scope = SyncScope { all_hosts: false, groups: vec!["work".into()], hosts: vec![] };
+        let export =
+            || sync_export(profile.clone(), paths(local.path()), None, remote.path().display().to_string()).unwrap();
+        fs::write(local.path().join("config"), before).unwrap();
+        export();
+        fs::write(local.path().join("config"), before.replace("group=work\nHost moving", "group=other\nHost moving"))
+            .unwrap();
+        export();
+        assert!(!remote.path().join("relaya/deleted.json").exists());
+        assert!(fs::read_to_string(remote.path().join("ssh/config")).unwrap().contains("Host moving"));
+        sync_import(profile, paths(local.path()), None, remote.path().display().to_string()).unwrap();
+        assert!(fs::read_to_string(local.path().join("config")).unwrap().contains("group=other\nHost moving"));
     }
 
     #[test]
@@ -1959,15 +2922,15 @@ mod tests {
         );
         let pending = sync_take_pending_deletions(paths(a.path()));
         assert_eq!(pending.len(), 5);
-        // Пользователь подтвердил одно удаление: удаляется только оно, с бэкапом; остальные больше не спрашиваются.
-        sync_apply_deletions(paths(a.path()), vec![DeletionKey { kind: "host".into(), key: "h0".into() }]).unwrap();
-        let cfg = fs::read_to_string(a.path().join("config")).unwrap();
-        assert!(!cfg.contains("Host h0\n") && cfg.contains("Host h1\n"), "{cfg}");
-        assert!(fs::read_dir(a.path()).unwrap().flatten().any(|e| e
-            .file_name()
-            .to_string_lossy()
-            .starts_with("config.")
-            && e.file_name().to_string_lossy().ends_with(".bak")));
+        let recreated = hosts.replace("10.0.0.0", "192.0.2.10");
+        fs::remove_file(a.path().join("config")).unwrap();
+        fs::write(a.path().join("config"), &recreated).unwrap();
+        assert!(
+            sync_apply_deletions(paths(a.path()), vec![DeletionKey { kind: "host".into(), key: "h0".into() }]).is_err()
+        );
+        assert_eq!(fs::read_to_string(a.path().join("config")).unwrap(), recreated);
+        assert_eq!(sync_take_pending_deletions(paths(a.path())), pending);
+        sync_apply_deletions(paths(a.path()), vec![]).unwrap();
         sync_import(p, paths(a.path()), None, d).unwrap();
         assert!(sync_take_pending_deletions(paths(a.path())).is_empty());
         assert!(fs::read_to_string(a.path().join("config")).unwrap().contains("Host h1\n"));
@@ -2042,14 +3005,28 @@ fn digest(s: &str) -> String {
 }
 
 fn local_items(profile: &SyncProfile, paths: &SyncPaths) -> Result<Items, CoreError> {
+    let text = if profile.tracks_local_config(&profile.effective_items()) {
+        read_config(&paths.config())?.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    collect_items(profile, paths, &text, &mut HashSet::new())
+}
+
+fn collect_items(
+    profile: &SyncProfile,
+    paths: &SyncPaths,
+    text: &str,
+    present: &mut HashSet<(String, String)>,
+) -> Result<Items, CoreError> {
     let items = profile.effective_items();
     let mut out = Items::new();
-    let text = fs::read_to_string(paths.config()).unwrap_or_default();
-    let hosts: Vec<_> =
-        parse_config(text.clone()).into_iter().filter(|h| profile.contains(h) && !h.is_git_service()).collect();
+    let hosts = parse_config(text.to_owned());
+    present.extend(hosts.iter().map(|h| ("host".into(), h.alias.clone())));
+    let hosts: Vec<_> = hosts.into_iter().filter(|h| profile.contains(h) && !h.is_git_service()).collect();
     let aliases_set: HashSet<String> = hosts.iter().map(|h| h.alias.clone()).collect();
     if items.contains(&SyncItem::SshConfig) {
-        let doc = Document::new(&text);
+        let doc = Document::new(text);
         for h in &hosts {
             out.insert(("host".into(), h.alias.clone()), digest(&doc.current_lines(&h.alias).join("\n")));
         }
@@ -2057,7 +3034,8 @@ fn local_items(profile: &SyncProfile, paths: &SyncPaths) -> Result<Items, CoreEr
     let read_list = |name: &str| -> Result<Vec<serde_json::Value>, CoreError> {
         match fs::read_to_string(paths.support(name)) {
             Ok(j) => try_decode_list(&j).map_err(|e| broken(name, e)),
-            Err(_) => Ok(vec![]),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e.into()),
         }
     };
     let id = |v: &serde_json::Value| v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -2068,6 +3046,7 @@ fn local_items(profile: &SyncProfile, paths: &SyncPaths) -> Result<Items, CoreEr
     }
     if items.contains(&SyncItem::Tunnels) {
         for v in read_list("tunnels.json")? {
+            present.insert(("tunnel".into(), id(&v)));
             if v.get("hostAlias").and_then(|x| x.as_str()).map(|a| aliases_set.contains(a)).unwrap_or(false) {
                 out.insert(("tunnel".into(), id(&v)), digest(&encode_sorted(&v)));
             }
@@ -2075,6 +3054,7 @@ fn local_items(profile: &SyncProfile, paths: &SyncPaths) -> Result<Items, CoreEr
     }
     if items.contains(&SyncItem::Desktops) {
         for v in read_list("desktops.json")? {
+            present.insert(("desktop".into(), id(&v)));
             let ok = profile.scope.all_hosts
                 || v.get("group")
                     .and_then(|x| x.as_str())
@@ -2147,6 +3127,24 @@ impl Tombstone {
     fn last(&self) -> &str {
         self.revived_at.as_deref().filter(|r| *r > self.deleted_at.as_str()).unwrap_or(&self.deleted_at)
     }
+}
+
+fn has_dead_hosts(tombs: &[Tombstone]) -> bool {
+    tombs.iter().any(|t| t.kind == "host" && t.dead())
+}
+
+fn scoped_dead_hosts(profile: &SyncProfile, text: &str, tombs: &[Tombstone]) -> Result<HashSet<String>, CoreError> {
+    let dead: HashSet<_> = tombs.iter().filter(|t| t.kind == "host" && t.dead()).map(|t| t.key.as_str()).collect();
+    if dead.is_empty() || !profile.effective_items().contains(&SyncItem::SshConfig) {
+        return Ok(HashSet::new());
+    }
+    let selected: HashSet<_> = parse_config(text.to_owned())
+        .into_iter()
+        .filter(|h| dead.contains(h.alias.as_str()) && profile.contains(h) && !h.is_git_service())
+        .map(|h| h.alias)
+        .collect();
+    validate_host_blocks(text, &selected.iter().map(|name| name.to_ascii_lowercase()).collect())?;
+    Ok(selected)
 }
 
 pub(crate) mod tombstones {
@@ -2259,11 +3257,12 @@ pub(crate) mod tombstones {
         paths: &SyncPaths,
         dir: &Path,
         local: &Items,
+        present: &HashSet<(String, String)>,
     ) -> Result<Vec<Tombstone>, CoreError> {
         let known = load_snapshot(profile, paths);
         let mut tombs = load(dir)?;
         let t = now();
-        for ((kind, key), _) in known.iter().filter(|(k, _)| !local.contains_key(*k)) {
+        for ((kind, key), _) in known.iter().filter(|(k, _)| !local.contains_key(*k) && !present.contains(*k)) {
             // Пропали разом все элементы вида — скорее пустой или сломанный файл, чем удаление.
             if !local.keys().any(|(k, _)| k == kind) {
                 continue;
@@ -2306,6 +3305,7 @@ pub(crate) mod tombstones {
 
     /// Убрать похороненное из общих файлов и записать `deleted.json`.
     pub(crate) fn strip_shared(
+        profile: &SyncProfile,
         dir: &Path,
         tombs: &mut Vec<Tombstone>,
         changed: &mut Vec<String>,
@@ -2314,10 +3314,16 @@ pub(crate) mod tombstones {
             return Ok(());
         }
         let gone = |kind: &str, key: &str| tombs.iter().any(|t| t.dead() && t.kind == kind && t.key == key);
-        if let Ok(text) = fs::read_to_string(dir.join("ssh/config")) {
+        let text = if profile.effective_items().contains(&SyncItem::SshConfig) && has_dead_hosts(tombs) {
+            read_config(&dir.join("ssh/config"))?
+        } else {
+            None
+        };
+        if let Some(text) = text {
+            let selected = scoped_dead_hosts(profile, &text, tombs)?;
             let mut doc = Document::new(&text);
             let mut cut = false;
-            for a in parse_config(text.clone()).into_iter().map(|h| h.alias).filter(|a| gone("host", a)) {
+            for a in selected {
                 while take_alias(&mut doc, &a).is_some() {
                     cut = true;
                 }
@@ -2334,6 +3340,9 @@ pub(crate) mod tombstones {
             ("tunnel", "relaya/tunnels.json"),
             ("desktop", "relaya/desktops.json"),
         ] {
+            if !tombs.iter().any(|t| t.dead() && t.kind == kind) {
+                continue;
+            }
             let Ok(j) = fs::read_to_string(dir.join(rel)) else { continue };
             let list: Vec<serde_json::Value> = try_decode_list(&j).map_err(|e| broken(rel, e))?;
             let kept: Vec<serde_json::Value> = list
@@ -2366,14 +3375,24 @@ pub(crate) mod tombstones {
     pub(crate) fn apply_locally(
         profile: &SyncProfile,
         paths: &SyncPaths,
-        dir: &Path,
+        tombs: &[Tombstone],
     ) -> Result<Vec<SyncItem>, CoreError> {
-        let tombs = load(dir)?;
-        if !tombs.iter().any(|t| t.dead()) {
+        let items = profile.effective_items();
+        if !tombs.iter().any(|t| {
+            t.dead()
+                && match t.kind.as_str() {
+                    "host" => items.contains(&SyncItem::SshConfig),
+                    "snippet" => items.contains(&SyncItem::Snippets),
+                    "tunnel" => items.contains(&SyncItem::Tunnels),
+                    "desktop" => items.contains(&SyncItem::Desktops),
+                    _ => false,
+                }
+        }) {
             return Ok(vec![]);
         }
         let known = load_snapshot(profile, paths);
-        let local = local_items(profile, paths)?;
+        let expected = if profile.tracks_local_config(&items) { read_config(&paths.config())? } else { None };
+        let local = collect_items(profile, paths, expected.as_deref().unwrap_or_default(), &mut HashSet::new())?;
         let dismissed: Vec<(String, String, String)> = fs::read_to_string(dismissed_file(paths))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -2401,7 +3420,7 @@ pub(crate) mod tombstones {
             n > MAX_SILENT || (n > 1 && n as f64 / total as f64 > MAX_SILENT_SHARE)
         });
         if mass {
-            let names = display_names(paths);
+            let names = display_names(paths, &doomed);
             let pending: Vec<PendingDeletion> = doomed
                 .iter()
                 .map(|t| PendingDeletion {
@@ -2417,13 +3436,16 @@ pub(crate) mod tombstones {
             return Ok(vec![]);
         }
         let set: HashSet<(String, String)> = doomed.iter().map(|t| (t.kind.clone(), t.key.clone())).collect();
-        remove_items(paths, &set)
+        remove_items(paths, &set, expected.as_deref())
     }
 
     /// Имена для диалога подтверждения: алиас хоста или поле `name` элемента.
-    fn display_names(paths: &SyncPaths) -> std::collections::HashMap<(String, String), String> {
+    fn display_names(paths: &SyncPaths, doomed: &[&Tombstone]) -> std::collections::HashMap<(String, String), String> {
         let mut out = std::collections::HashMap::new();
         for (kind, name) in [("snippet", "snippets.json"), ("tunnel", "tunnels.json"), ("desktop", "desktops.json")] {
+            if !doomed.iter().any(|t| t.kind == kind) {
+                continue;
+            }
             let Ok(j) = fs::read_to_string(paths.support(name)) else { continue };
             for v in try_decode_list::<serde_json::Value>(&j).unwrap_or_default() {
                 if let (Some(id), Some(n)) =
@@ -2471,10 +3493,24 @@ pub(crate) mod tombstones {
     }
 
     /// Удалить элементы из локальных файлов: перед этим бэкап с датой (и config.bak для ~/.ssh/config).
-    pub(crate) fn remove_items(paths: &SyncPaths, set: &HashSet<(String, String)>) -> Result<Vec<SyncItem>, CoreError> {
+    fn remove_items(
+        paths: &SyncPaths,
+        set: &HashSet<(String, String)>,
+        expected: Option<&str>,
+    ) -> Result<Vec<SyncItem>, CoreError> {
         let gone = |kind: &str, key: &str| set.contains(&(kind.to_string(), key.to_string()));
         let mut changed = Vec::new();
-        if let Ok(text) = fs::read_to_string(paths.config()) {
+        let affected: HashSet<_> =
+            set.iter().filter(|(k, _)| k == "host").map(|(_, a)| a.to_ascii_lowercase()).collect();
+        if !affected.is_empty() {
+            #[cfg(target_os = "macos")]
+            let _guard = lock_config(paths)?;
+            let current = read_config(&paths.config())?;
+            if current.as_deref() != expected || current.is_none() {
+                return Err(CoreError::Io("Конфигурация SSH изменилась: удаление отменено".into()));
+            }
+            let text = current.unwrap_or_default();
+            validate_host_blocks(&text, &affected)?;
             let mut doc = Document::new(&text);
             let mut cut = false;
             for h in parse_config(text.clone()) {
@@ -2501,6 +3537,9 @@ pub(crate) mod tombstones {
             ("tunnel", "tunnels.json", SyncItem::Tunnels),
             ("desktop", "desktops.json", SyncItem::Desktops),
         ] {
+            if !set.iter().any(|(k, _)| k == kind) {
+                continue;
+            }
             let Ok(j) = fs::read_to_string(paths.support(name)) else { continue };
             let list: Vec<serde_json::Value> = try_decode_list(&j).map_err(|e| broken(name, e))?;
             let kept: Vec<serde_json::Value> = list
@@ -2523,6 +3562,11 @@ pub(crate) mod tombstones {
 
     /// Применить подтверждённые; остальные из ожидающих — запомнить как отклонённые.
     pub(crate) fn apply_confirmed(paths: &SyncPaths, confirmed: &[DeletionKey]) -> Result<Vec<SyncItem>, CoreError> {
+        if confirmed.iter().any(|c| c.kind == "host") {
+            return Err(CoreError::Io(
+                "Откройте актуальную карточку SSH-хоста и удалите его локально. Очередь удалений не изменена.".into(),
+            ));
+        }
         let pending = take_pending(paths);
         let ok = |p: &PendingDeletion| confirmed.iter().any(|c| c.kind == p.kind && c.key == p.key);
         let set: HashSet<(String, String)> =
@@ -2536,6 +3580,24 @@ pub(crate) mod tombstones {
         fs::create_dir_all(&paths.support)?;
         fs::write(dismissed_file(paths), serde_json::to_string(&dismissed)?)?;
         let _ = fs::remove_file(pending_file(paths));
-        remove_items(paths, &set)
+        remove_items(paths, &set, None)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn automatic_host_removal_rechecks_snapshot_before_backup() {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = SyncPaths { ssh: tmp.path().display().to_string(), support: tmp.path().display().to_string() };
+            let expected = "Host a\n    User old\n\nHost other\n    User safe\n";
+            let changed = expected.replace("User old", "User new");
+            fs::write(paths.config(), &changed).unwrap();
+            let set = [("host".into(), "a".into())].into_iter().collect();
+            assert!(remove_items(&paths, &set, Some(expected)).is_err());
+            assert_eq!(fs::read_to_string(paths.config()).unwrap(), changed);
+            assert!(!tmp.path().join("config.bak").exists());
+        }
     }
 }

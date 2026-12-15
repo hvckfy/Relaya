@@ -111,7 +111,7 @@ internal sealed class KeysPage : UserControl
         var server = new TextBox { PlaceholderText = "gitlab.com", Header = L("Git-сервер"), MinWidth = 280 };
         void AddGit()
         {
-            // `git@gitlab.com` → `gitlab.com`: пользователя git для нового блока ставит ядро (config_bind_key).
+            // `git@gitlab.com` → `gitlab.com`: пользователя git для нового блока ставит ядро.
             var n = server.Text.Trim();
             if (n.LastIndexOf('@') is var at and >= 0) n = n[(at + 1)..];
             if (n.Length == 0 || n.Contains(' ') || all.Contains(n)) return;
@@ -152,7 +152,17 @@ internal sealed class KeysPage : UserControl
         };
         if (await d.ShowAsync() != ContentDialogResult.Primary) return;
         var hosts = servers.Children.Concat(gits.Children).OfType<CheckBox>().Where(c => c.IsChecked == true).Select(c => (string)c.Tag).ToList();
-        AppState.WriteConfig(RelayaCoreMethods.ConfigBindKey(AppState.ConfigText(), key, hosts));
+        try
+        {
+            if (AppState.ConfigText() != text)
+                throw new InvalidOperationException(L("Конфигурация изменилась. Откройте редактор заново и проверьте изменения."));
+            if (!AppState.BindKey(text, key, hosts)) return;
+        }
+        catch (Exception e) when (e is CoreException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            await Ui.ShowError(XamlRoot, L("Не удалось сохранить"), e.Message);
+            return;
+        }
         await Build();
     }
 

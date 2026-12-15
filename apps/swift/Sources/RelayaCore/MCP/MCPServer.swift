@@ -36,35 +36,42 @@ public final class MCPServer {
 
     /// Обычная конфигурация: ~/.ssh/config, политика и журнал из Application Support, системные ssh и диалог.
     public static func standard(askpassExecutable: String) -> MCPServer {
-        let keychain = KeychainStore()
-        return MCPServer(
+        MCPServer(
             hosts: { (try? SSHConfigParser.load()) ?? [] },
             policy: { MCPPolicyStore().load() },
             log: MCPLog(),
-            execute: { host, command, timeout in
-                var args = ["-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15"]
-                args += KeyInstaller.keyOptions(for: host)
-                var env: [String: String] = [:]
-                if !host.usesKey, keychain.hasPassword(for: host.keychainAccount) {
-                    env = KeyInstaller(askpassExecutable: askpassExecutable)
-                        .askpassEnvironment(.init(store: keychain, account: host.keychainAccount, kind: .password, alias: host.alias))
-                    args += KeyInstaller.askpassOptions
-                } else {
-                    args += ["-o", "BatchMode=yes"]
-                }
-                do {
-                    return try await ProcessRunner.run(
-                        "/usr/bin/ssh", args + [host.alias, command],
-                        environment: env, timeout: timeout)
-                } catch {
-                    return ProcessResult(status: -1, stdout: "", stderr: error.localizedDescription)
-                }
-            },
+            execute: standardExecutor(askpassExecutable: askpassExecutable),
             confirm: { host, command, client in
                 await MCPServer.askWithDialog(host: host, command: command, client: client)
             },
             loginGatePath: LoginGateFile.path
         )
+    }
+
+    static func standardExecutor(askpassExecutable: String, configURL: URL? = nil) -> Executor {
+        let keychain = KeychainStore()
+        return { host, command, timeout in
+            var args = configURL.map { ["-F", $0.path] } ?? []
+            args += ["-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15"]
+            // LogVerbose can force expanded ProxyCommand diagnostics even at LogLevel=ERROR.
+            args += ["-o", "LogLevel=ERROR", "-o", "LogVerbose=none"]
+            args += KeyInstaller.keyOptions(for: host)
+            var env: [String: String] = [:]
+            if !host.usesKey, keychain.hasPassword(for: host.keychainAccount) {
+                env = KeyInstaller(askpassExecutable: askpassExecutable)
+                    .askpassEnvironment(.init(store: keychain, account: host.keychainAccount, kind: .password, alias: host.alias))
+                args += KeyInstaller.askpassOptions
+            } else {
+                args += ["-o", "BatchMode=yes"]
+            }
+            do {
+                return try await ProcessRunner.run(
+                    "/usr/bin/ssh", args + [host.alias, command],
+                    environment: env, timeout: timeout)
+            } catch {
+                return ProcessResult(status: -1, stdout: "", stderr: error.localizedDescription)
+            }
+        }
     }
 
     // MARK: - Цикл

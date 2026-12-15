@@ -17,7 +17,13 @@ internal sealed class SyncService
 {
     public static SyncService Shared { get; } = new();
 
-    public enum State { Idle, Syncing, Conflict, Failed }
+    public enum State { Idle, Syncing, Conflict, Failed, CacheRestored }
+
+    internal static bool IsBaselineRecovery(string path) => path.StartsWith(".relaya-recovery/base/ssh/config@", StringComparison.Ordinal);
+
+    private static string FolderConflictMessage(List<SyncConflict> list) => list.Any(c => IsBaselineRecovery(c.path))
+        ? L("Повреждена локальная база SSH. Можно отложить обмен или восстановить только базу из общей папки. Рабочие конфиги не изменятся.")
+        : L("Конфликт в %@ файл(ах)", list.Count);
 
     private const string PassphraseAccount = "relaya-sync-keys";
     private static readonly string Support = Data.AppState.Support;
@@ -139,7 +145,7 @@ internal sealed class SyncService
 
     public async Task SyncAll(bool interactive = true)
     {
-        foreach (var p in Profiles.Where(p => p.enabled && (interactive || p.auto))) await Sync(p.id);
+        foreach (var p in Profiles.Where(p => p.enabled && (interactive || (p.auto && StateOf(p).State != State.CacheRestored)))) await Sync(p.id);
     }
 
     public async Task Sync(string id)
@@ -183,7 +189,7 @@ internal sealed class SyncService
                 {
                     case SyncOutcome.Conflict c:
                         conflicts[p.id] = c.conflicts.ToList();
-                        Set(p, State.Conflict, L("Конфликт в %@ файл(ах)", c.conflicts.Count));
+                        Set(p, State.Conflict, FolderConflictMessage(c.conflicts));
                         return;
                     case SyncOutcome.Synced s: imported = s.imported; break;
                     default: imported = new(); break;
@@ -235,7 +241,13 @@ internal sealed class SyncService
                 if (outcome is SyncOutcome.Conflict c)
                 {
                     conflicts[id] = c.conflicts.ToList();
-                    Set(p, State.Conflict, L("Конфликт в %@ файл(ах)", c.conflicts.Count));
+                    Set(p, State.Conflict, FolderConflictMessage(c.conflicts));
+                    return;
+                }
+                if (outcome is SyncOutcome.Synced && choices.Keys.Any(IsBaselineRecovery))
+                {
+                    conflicts.TryRemove(id, out _);
+                    Set(p, State.CacheRestored, L("Локальная база SSH восстановлена; повторите синхронизацию."));
                     return;
                 }
                 imported = outcome is SyncOutcome.Synced s ? s.imported : new();

@@ -253,6 +253,8 @@ public struct GitSync: Sendable {
 
 /// Папка в iCloud Drive вместо git: сначала влить пришедшее, потом выгрузить своё (слияние без удалений).
 public enum FolderSync {
+    public static func isBaselineRecovery(_ path: String) -> Bool { path.hasPrefix(".relaya-recovery/base/ssh/config@") }
+
     public static var iCloudRoot: URL {
         FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Mobile Documents/com~apple~CloudDocs")
     }

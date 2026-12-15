@@ -56,6 +56,42 @@ import Testing
         ((result["content"] as! [[String: Any]])[0]["text"] as! String)
     }
 
+    @Test func standardExecutorSuppressesProxyDiagnosticsButKeepsStderr() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "mcp-ssh-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = directory.appending(path: "config")
+        let sentinel = "relaya-fixture-expanded-proxy"
+        let proxyStderr = "relaya-fixture-proxy-stderr"
+        try """
+        Host fixture-target
+            HostName 127.0.0.1
+            IdentityFile /dev/null
+            IdentityAgent none
+            UserKnownHostsFile /dev/null
+            GlobalKnownHostsFile /dev/null
+            LogLevel DEBUG3
+            LogVerbose *
+            ProxyCommand echo \(proxyStderr) >&2; : \(sentinel)
+        """.write(to: config, atomically: true, encoding: .utf8)
+
+        let hosts = try SSHConfigParser.load(from: config)
+        let log = MCPLog(url: directory.appending(path: "log.jsonl"))
+        let server = MCPServer(
+            hosts: { hosts }, policy: { MCPPolicy(defaultMode: .readOnly) }, log: log,
+            execute: MCPServer.standardExecutor(askpassExecutable: "/usr/bin/false", configURL: config),
+            confirm: { _, _, _ in false })
+        let result = await call(server, "run_command", ["host": "fixture-target", "command": "uptime", "timeout_seconds": 5])
+        let reply = text(result)
+        #expect(result["isError"] as? Bool == true)
+        #expect(reply.contains("[exit code: 255]"))
+        #expect(reply.contains(proxyStderr))
+        #expect(!reply.contains(sentinel))
+        let logged = try #require(log.recent().first?.output)
+        #expect(logged.contains(proxyStderr))
+        #expect(!logged.contains(sentinel))
+    }
+
     /// B-7: after a refused login the agent's retries never start ssh; the gate file opening lets one through.
     @Test func refusedLoginStopsRetriesUntilTheGateOpens() async throws {
         let gate = FileManager.default.temporaryDirectory.appending(path: "gate-\(UUID().uuidString).json").path

@@ -29,6 +29,7 @@ internal sealed class KeyWizardPage : UserControl
 
     private readonly Dictionary<string, string> statuses = new();
     private string? error, rollback;
+    private SshConfigFile.HostKeyBindingProposal? bindingProposal;
 
     public KeyWizardPage(SshHost host)
     {
@@ -40,6 +41,7 @@ internal sealed class KeyWizardPage : UserControl
 
     private static string KeyPath(string name) => Path.Combine(AppState.SshDir, name);
     private string KeyFile => createNew ? KeyPath(newName) : KeyPath(existingKey);
+    private string BindingKey => "~/.ssh/" + Path.GetFileName(KeyFile);
 
     private static List<string> ExistingKeys() => Directory.Exists(AppState.SshDir)
         ? Directory.GetFiles(AppState.SshDir, "*.pub").Select(p => Path.GetFileNameWithoutExtension(p)).OrderBy(n => n).ToList()
@@ -54,7 +56,21 @@ internal sealed class KeyWizardPage : UserControl
 
     private void Build()
     {
-        var (page, body) = Ui.Scaffold(L("Вход по ключу: %@", host.alias), Buttons());
+        string? previewError = null;
+        if (step == Step.Key) bindingProposal = null;
+        if (step == Step.Preview)
+        {
+            bindingProposal = null;
+            try
+            {
+                bindingProposal = AppState.ProposeHostKeyBinding(BindingKey, host.alias);
+            }
+            catch (Exception e) when (e is CoreException or IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException)
+            {
+                previewError = e.Message;
+            }
+        }
+        var (page, body) = Ui.Scaffold(L("Вход по ключу: %@", host.alias), Buttons(bindingProposal != null));
         Content = page;
         var bar = new BreadcrumbBar
         {
@@ -67,22 +83,29 @@ internal sealed class KeyWizardPage : UserControl
         switch (step)
         {
             case Step.Key: KeyStep(form); break;
-            case Step.Preview: PreviewStep(form); break;
+            case Step.Preview: PreviewStep(form, bindingProposal, previewError); break;
             default: ApplyStep(form); break;
         }
     }
 
-    private UIElement[] Buttons() => step switch
+    private UIElement[] Buttons(bool canApply) => step switch
     {
         Step.Key => new UIElement[] { Ui.Button(L("Отмена"), Close), Ui.Button(L("Далее"), () => { step = Step.Preview; Build(); }, accent: true) },
         Step.Preview => new UIElement[]
         {
             Ui.Button(L("Назад"), () => { step = Step.Key; Build(); }),
-            Ui.Button(L("Применить"), () => _ = ApplyAsync(), accent: true),
+            ApplyButton(canApply),
         },
         Step.Apply => Array.Empty<UIElement>(),
         _ => new UIElement[] { Ui.Button(L("Готово"), Close, accent: true) },
     };
+
+    private Button ApplyButton(bool enabled)
+    {
+        var button = Ui.Button(L("Применить"), () => _ = ApplyAsync(), accent: true);
+        button.IsEnabled = enabled;
+        return button;
+    }
 
     private void Close()
     {
@@ -126,22 +149,38 @@ internal sealed class KeyWizardPage : UserControl
 
     // --- Шаг 2: предпросмотр ---
 
-    private void PreviewStep(StackPanel form)
+    private void PreviewStep(StackPanel form, SshConfigFile.HostKeyBindingProposal? proposal, string? previewError)
     {
+        if (proposal == null)
+        {
+            form.Children.Add(new InfoBar
+            {
+                Severity = InfoBarSeverity.Error,
+                IsOpen = true,
+                IsClosable = false,
+                Title = L("Не удалось сохранить"),
+                Message = previewError,
+            });
+            return;
+        }
         form.Children.Add(Ui.Secondary(L("Что будет сделано:")));
         var lines = new List<string>();
         if (createNew) lines.Add(L("создать ключ %@ (ed25519)", "~/.ssh/" + newName));
         lines.Add(L("дописать открытый ключ в ~/.ssh/authorized_keys на %@", host.alias));
         if ((createNew ? passphrase : existingPassphrase).Length > 0) lines.Add(L("добавить ключ в ssh-agent"));
         lines.Add(L("проверить вход только этим ключом"));
-        lines.Add(L("после успешной проверки — IdentityFile и IdentitiesOnly yes в ~/.ssh/config (копия config.relaya.bak)"));
+        if (proposal.HasChanges)
+            lines.Add(L("после успешной проверки — IdentityFile и IdentitiesOnly yes в ~/.ssh/config (копия config.relaya.bak)"));
         foreach (var l in lines) form.Children.Add(new TextBlock { Text = "• " + l, TextWrapping = TextWrapping.Wrap });
-        var keyPath = "~/.ssh/" + (createNew ? newName : existingKey);
-        var preview = RelayaCoreMethods.ConfigRenderedLines(RelayaCoreMethods.ConfigBindKey(AppState.ConfigText(), keyPath, new List<string> { host.alias }), host, host.alias);
+        if (!proposal.HasChanges)
+        {
+            form.Children.Add(Ui.Secondary("~/.ssh/config: " + L("без изменений")));
+            return;
+        }
         form.Children.Add(Ui.Section(L("Будет записано в ~/.ssh/config")));
         form.Children.Add(Ui.Card(new TextBlock
         {
-            Text = string.Join("\n", preview),
+            Text = string.Join("\n", RelayaCoreMethods.ConfigCurrentLines(proposal.Text, host.alias)),
             IsTextSelectionEnabled = true,
             FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Mono, Consolas"),
         }));
@@ -192,6 +231,7 @@ internal sealed class KeyWizardPage : UserControl
 
     private async Task ApplyAsync()
     {
+        if (step != Step.Preview || bindingProposal is not { } proposal) return;
         step = Step.Apply;
         error = rollback = null;
         statuses.Clear();
@@ -202,6 +242,9 @@ internal sealed class KeyWizardPage : UserControl
         string? current = null;
         try
         {
+            current = "Config";
+            proposal.EnsureCurrent();
+
             // 1. Ключ
             current = "Ключ";
             if (createNew)
@@ -258,14 +301,15 @@ internal sealed class KeyWizardPage : UserControl
             // 5. Config — только после успешной проверки.
             current = "Config";
             Set(current, "running");
-            AppState.WriteConfig(RelayaCoreMethods.ConfigBindKey(AppState.ConfigText(), "~/.ssh/" + Path.GetFileName(keyFile), new List<string> { host.alias }));
-            Set(current, "ok");
+            Set(current, AppState.SaveHostKeyBinding(proposal) ? "ok" : "skipped");
             step = Step.Done;
         }
         catch (Exception e)
         {
             if (current != null) statuses[current] = "failed";
-            error = e.Message;
+            error = e is SshConfigFile.StaleConfigException
+                ? L("Конфигурация изменилась. Откройте редактор заново и проверьте изменения.")
+                : e.Message;
             var undone = new List<string>();
             if (createdKey)
             {

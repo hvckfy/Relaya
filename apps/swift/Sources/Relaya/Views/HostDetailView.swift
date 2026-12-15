@@ -61,7 +61,7 @@ struct HostDetailView: View {
                 info(L("Адрес"), host.hostName ?? host.alias)
                 info(L("Пользователь"), host.user ?? "—")
                 info(L("Порт"), String(host.port ?? 22))
-                info("ProxyJump", host.proxyJump ?? "—")
+                info(L("Маршрут"), routeSummary)
             }
             Section(L("Аутентификация")) {
                 // Е.1: ssh этого хоста запускает программы из конфига — сохранённый пароль не подставляется (M8).
@@ -92,6 +92,17 @@ struct HostDetailView: View {
         switch model.docker[host.alias] {
         case nil, .notInstalled?: false
         default: true
+        }
+    }
+
+    private var routeSummary: String {
+        guard let document = model.configDocument else { return "—" }
+        switch document.route(for: host.alias) {
+        case .inherit: return L("Не задан в этом блоке")
+        case .direct: return L("Напрямую")
+        case .jump(let destination): return destination
+        case .command: return L("Команда — см. ~/.ssh/config")
+        case .unavailable: return L("Измените маршрут вручную в ~/.ssh/config.")
         }
     }
 

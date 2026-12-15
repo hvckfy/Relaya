@@ -2,10 +2,17 @@
 //! Видны и правятся все блоки, включая git-серверы (gitlab.com, свой Forgejo) и общие `Host a b`.
 //! Только этот ключ (IdentitiesOnly) — иначе ssh-agent перебирает все ключи и сервер рвёт вход.
 
-use crate::ssh_config::{is_pattern, parse_destination, Document};
+use crate::error::CoreError;
+use crate::ssh_config::{
+    aliases, check_literal_alias, is_pattern, parse_destination, split_key_value, unique_host_blocks, Document,
+};
 
 fn key_of(line: &str) -> (String, String) {
     let t = line.trim();
+    let header = split_key_value(t);
+    if header.0 == "host" {
+        return header;
+    }
     let t = if t.starts_with('#') { t } else { crate::ssh_config::strip_comment(t) };
     let mut it = t.splitn(2, |c: char| c.is_whitespace() || c == '=');
     let k = it.next().unwrap_or("").to_lowercase();
@@ -41,10 +48,6 @@ fn quoted(path: &str) -> String {
     }
 }
 
-fn host_aliases(value: &str) -> Vec<String> {
-    value.split_whitespace().map(str::to_string).collect()
-}
-
 /// Все конкретные хосты конфига (без шаблонов) — для выбора, включая git-серверы.
 #[uniffi::export]
 pub fn config_all_aliases(text: String) -> Vec<String> {
@@ -52,7 +55,7 @@ pub fn config_all_aliases(text: String) -> Vec<String> {
     for l in text.lines() {
         let (k, v) = key_of(l);
         if k == "host" {
-            for a in host_aliases(&v) {
+            for a in aliases(&v) {
                 if !is_pattern(a.clone()) && !out.contains(&a) {
                     out.push(a);
                 }
@@ -71,7 +74,7 @@ pub fn config_key_hosts(text: String, key: String) -> Vec<String> {
     for l in text.lines() {
         let (k, v) = key_of(l);
         match k.as_str() {
-            "host" => current = host_aliases(&v).into_iter().filter(|a| !is_pattern(a.clone())).collect(),
+            "host" => current = aliases(&v).into_iter().filter(|a| !is_pattern(a.clone())).collect(),
             "match" => current.clear(),
             "identityfile" if norm(&v) == want => {
                 for a in &current {
@@ -90,6 +93,17 @@ pub fn config_key_hosts(text: String, key: String) -> Vec<String> {
 /// Хоста нет в конфиге — появится короткий блок. Общий блок `Host a b` разделяется, только если выбраны не все его имена.
 #[uniffi::export]
 pub fn config_bind_key(text: String, key: String, hosts: Vec<String>) -> String {
+    config_bind_key_checked(text.clone(), key, hosts).unwrap_or(text)
+}
+
+/// Возвращает новый текст или ошибку до записи; совпадение байтов означает отсутствие изменений.
+#[uniffi::export]
+pub fn config_bind_key_checked(text: String, key: String, hosts: Vec<String>) -> Result<String, CoreError> {
+    for value in hosts.iter().chain([&key]) {
+        if value.contains(['\r', '\n', '\0']) {
+            return Err(CoreError::InvalidValue(value.clone()));
+        }
+    }
     let mut doc = Document::new(&text);
     // `git@host` без своего блока — это хост `host` с `User git`.
     let mut users: Vec<(String, Option<String>, Option<i64>)> = Vec::new();
@@ -107,7 +121,16 @@ pub fn config_bind_key(text: String, key: String, hosts: Vec<String>) -> String 
             d.host
         })
         .collect();
-    let before = config_key_hosts(text, key.clone());
+    let before = config_key_hosts(text.clone(), key.clone());
+    let affected = before.iter().chain(&hosts).map(|name| name.to_ascii_lowercase()).collect();
+    unique_host_blocks(doc.lines.iter(), &affected)?;
+    let existing = config_all_aliases(text.clone());
+    for name in &hosts {
+        check_literal_alias(name)?;
+        if existing.iter().chain(&hosts).any(|a| a != name && a.eq_ignore_ascii_case(name)) {
+            return Err(CoreError::AliasTaken(name.clone()));
+        }
+    }
     for a in before.iter().filter(|a| !hosts.contains(a)) {
         split_if_shared(&mut doc, a, &[]);
         set_key(&mut doc, a, None, &key);
@@ -133,7 +156,38 @@ pub fn config_bind_key(text: String, key: String, hosts: Vec<String>) -> String 
         split_if_shared(&mut doc, a, &hosts);
         set_key(&mut doc, a, Some(&key), &key);
     }
-    doc.text()
+    let unchanged = doc.lines.iter().map(|line| line.trim_end_matches('\r')).eq(text.lines());
+    Ok(if unchanged { text } else { doc.text() })
+}
+
+/// Назначить ключ только существующему отдельному блоку, не меняя назначения остальных хостов.
+#[uniffi::export]
+pub fn config_bind_host_key_checked(text: String, key: String, alias: String) -> Result<String, CoreError> {
+    check_literal_alias(&alias)?;
+    if key.is_empty() || key.contains(['\r', '\n', '\0', '"']) {
+        return Err(CoreError::Io("Сложная строка IdentityFile. Измените ~/.ssh/config вручную.".into()));
+    }
+    let mut doc = Document::new(&text);
+    unique_host_blocks(doc.lines.iter(), &[alias.to_ascii_lowercase()].into_iter().collect())?;
+    let block = doc.block(&alias).ok_or_else(|| CoreError::NotFound(alias.clone()))?;
+    if block.is_shared {
+        return Err(CoreError::SharedBlock(alias));
+    }
+    let header = block.host_line as usize;
+    let crlf = doc.lines[header].ends_with('\r');
+    set_key(&mut doc, &alias, Some(&key), &key);
+    if crlf {
+        for i in [header + 1, header + 2] {
+            if i + 1 < doc.lines.len() || text.ends_with('\n') {
+                doc.lines[i].push('\r');
+            }
+        }
+    }
+    let mut updated = doc.lines.join("\n");
+    if text.ends_with('\n') {
+        updated.push('\n');
+    }
+    Ok(updated)
 }
 
 /// Если `alias` в общем блоке и не все его имена в `keep_together` — вынести его в свой блок с теми же настройками.
@@ -143,7 +197,7 @@ fn split_if_shared(doc: &mut Document, alias: &str, keep_together: &[String]) {
         return;
     }
     let (_, value) = key_of(&doc.lines[b.host_line as usize]);
-    let names = host_aliases(&value);
+    let names = aliases(&value);
     if names.iter().all(|n| keep_together.contains(n)) {
         return;
     }
@@ -221,6 +275,38 @@ mod tests {
             vec!["gitlab.farcana.com", "git.lan.example"]
         );
         assert_eq!(config_all_aliases(CONFIG.into()), vec!["gitlab.farcana.com", "git.lan.example", "web"]);
+    }
+
+    #[test]
+    fn checked_assignment_distinguishes_refusal_repair_and_noop() {
+        let bind = |text: &str| config_bind_key_checked(text.into(), "k".into(), vec!["box".into()]);
+        let original = "Host box\n    IdentityFile k\n";
+        let ambiguous = format!("{original}Host \"box\" peer\n    User first\n");
+        assert_eq!(config_key_hosts(ambiguous.clone(), "k".into()), ["box"]);
+        assert!(matches!(bind(&ambiguous), Err(CoreError::Io(_))));
+        assert_eq!(config_bind_key(ambiguous.clone(), "k".into(), vec!["box".into()]), ambiguous);
+        let repaired = bind(original).unwrap();
+        assert_eq!(repaired, format!("{original}    IdentitiesOnly yes\n"));
+        assert_eq!(bind(repaired.trim_end()).unwrap(), repaired.trim_end());
+        let windows = repaired.replace('\n', "\r\n");
+        assert_eq!(bind(&windows).unwrap(), windows);
+    }
+
+    #[test]
+    fn wizard_key_changes_only_the_existing_target() {
+        let kept = "Host kept\r\n    IdentityFile other\r\n    IdentityFile k\r\n    IdentitiesOnly no";
+        let before = format!("Host target\r\n    User one\r\n{kept}");
+        let expected = format!("Host target\r\n    IdentityFile k\r\n    IdentitiesOnly yes\r\n    User one\r\n{kept}");
+        let bind = |input| config_bind_host_key_checked(input, "k".into(), "target".into());
+        assert_eq!(bind(before).unwrap(), expected);
+        assert_eq!(bind(expected.clone()).unwrap(), expected);
+        assert_eq!(
+            bind("Host target\r\n    User one".into()).unwrap(),
+            "Host target\r\n    IdentityFile k\r\n    IdentitiesOnly yes\r\n    User one"
+        );
+        for refused in ["Host other\n", "Host target peer\n", "Host target\nHost \"TARGET\"\n"] {
+            assert!(bind(refused.into()).is_err());
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ struct HostEditorView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
-    let original: SSHHost?
+    private let requestedAlias: String?
     @State private var host: SSHHost
     @State private var portText: String
     @State private var keepAliveText: String
@@ -17,14 +17,26 @@ struct HostEditorView: View {
     @State private var hasSavedPassword = false
     @State private var storeInKeychain = true
     /// ~/.ssh/config и список ключей читаются один раз при открытии, а не на каждую перерисовку (П6).
+    @State private var didLoadDocument = false
     @State private var document: SSHConfigDocument?
+    @State private var editorSnapshot: SSHHostEditorSnapshot?
     @State private var keyFiles: [String] = []
 
+    private enum RouteKind: Hashable {
+        case inherit, direct, jump, command, unavailable
+    }
+    @State private var routeKind: RouteKind = .inherit
+    @State private var jumpTarget = ""
+    @State private var routeCommand = ""
+    /// Маршрут в снимке ~/.ssh/config на момент открытия редактора — базис сравнения «изменено ли».
+    @State private var snapshotRoute: SSHBlockRoute = .inherit
+
     init(original: SSHHost?, draft: SSHHost) {
-        self.original = original
-        _host = State(initialValue: draft)
-        _portText = State(initialValue: draft.port.map(String.init) ?? "22")
-        _keepAliveText = State(initialValue: draft.serverAliveInterval.map(String.init) ?? "")
+        requestedAlias = original?.alias
+        let initial = original.map { SSHHost(alias: $0.alias) } ?? draft
+        _host = State(initialValue: initial)
+        _portText = State(initialValue: initial.port.map(String.init) ?? "22")
+        _keepAliveText = State(initialValue: initial.serverAliveInterval.map(String.init) ?? "")
     }
 
     var body: some View {
@@ -37,10 +49,12 @@ struct HostEditorView: View {
                             text: L("Хост объявлен вместе с другими алиасами (Host a b). Чтобы не разорвать блок, отредактируйте ~/.ssh/config вручную."),
                             color: Theme.org, tint: Theme.orgTint)
                     }
-                    basics
-                    auth
-                    network
-                    preview
+                    if document != nil {
+                        basics
+                        auth
+                        network
+                        preview
+                    }
                 }
                 .padding(.horizontal, 24)
                 .padding(.bottom, 14)
@@ -50,13 +64,29 @@ struct HostEditorView: View {
         // UI-M3: the sheet never outgrows a 13" MacBook Air screen.
         .frame(minWidth: 560, idealWidth: 640, maxWidth: 900, minHeight: 480, idealHeight: 760, maxHeight: .infinity)
         .background(Theme.bg)
-        .onChange(of: host.alias) { _, v in splitDestination(v) }
-        .onAppear {
-            document = try? model.store.loadDocument()
+        .onAppear(perform: loadDocumentOnce)
+    }
+
+    private func loadDocumentOnce() {
+        guard !didLoadDocument else { return }
+        didLoadDocument = true
+        do {
+            let loaded = try model.store.loadDocument()
+            if let requestedAlias {
+                let snapshot = try SSHHostEditorSnapshot(document: loaded, alias: requestedAlias)
+                editorSnapshot = snapshot
+                host = snapshot.host
+                portText = snapshot.portText
+                keepAliveText = snapshot.keepAliveText
+                if !snapshot.block.isShared {
+                    hasSavedPassword = model.keychain.hasPassword(for: snapshot.credentialAccount)
+                }
+            }
+            loadRouteFromSnapshot()
             keyFiles = Self.scanKeyFiles()
-            if let original { hasSavedPassword = model.keychain.hasPassword(for: original.keychainAccount) }
-            // У нового хоста без сохранённого пароля галочка включена — достаточно ввести пароль.
-            storeInKeychain = true
+            document = loaded
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -64,7 +94,7 @@ struct HostEditorView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            Text(original == nil ? L("Новый хост") : L("Изменить хост"))
+            Text(requestedAlias == nil ? L("Новый хост") : L("Изменить хост"))
                 .font(.system(size: 17, weight: .bold))
             Spacer()
         }
@@ -76,7 +106,7 @@ struct HostEditorView: View {
     private var basics: some View {
         FormGroup(title: L("Основное")) {
             FieldRow(L("Алиас (Host)")) {
-                MonoField(text: $host.alias, placeholder: "staging-web", width: 300)
+                MonoField(text: aliasInput, placeholder: "staging-web", width: 300)
                     .help(L("Короткое имя без «@» и пробелов. Можно вставить user@host:port — разложим по полям."))
             }
             FieldRow(L("Адрес (HostName)")) {
@@ -175,10 +205,14 @@ struct HostEditorView: View {
                         .frame(width: 160)
                         .disabled(!storeInKeychain)
                         .onChange(of: password) { passwordEdited = true }
-                    if hasSavedPassword, let original {
+                    if hasSavedPassword, let account = editorSnapshot?.credentialAccount, let document {
                         Button(L("Удалить из Keychain")) {
                             do {
-                                try model.keychain.deletePassword(for: original.keychainAccount)
+                                let current = try model.store.loadDocument()
+                                guard current.text.utf8.elementsEqual(document.text.utf8) else {
+                                    throw SSHConfigDocument.EditError.stalePreview
+                                }
+                                try model.keychain.deletePassword(for: account)
                                 hasSavedPassword = false
                                 password = ""
                                 passwordEdited = false
@@ -199,19 +233,30 @@ struct HostEditorView: View {
 
     private var network: some View {
         FormGroup(title: L("Сеть")) {
-            FieldRow("ProxyJump") {
-                Picker("ProxyJump", selection: optional(\.proxyJump)) {
-                    Text(L("нет")).tag("")
-                    ForEach(model.hosts.filter { $0.alias != original?.alias }) { h in
-                        Text("\(h.alias) (\(h.subtitle))").tag(h.alias)
+            FieldRow(L("Маршрут")) {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Picker(L("Тип маршрута"), selection: $routeKind) {
+                        Text(L("Как в конфиге")).tag(RouteKind.inherit)
+                        Text(L("Напрямую")).tag(RouteKind.direct)
+                        Text(L("Через хост (ProxyJump)")).tag(RouteKind.jump)
+                        Text(L("Через команду (ProxyCommand)")).tag(RouteKind.command)
+                        if snapshotRoute == .unavailable {
+                            Text(L("Требует ручной настройки")).tag(RouteKind.unavailable)
+                        }
                     }
-                    if let j = host.proxyJump, !j.isEmpty, !model.hosts.contains(where: { $0.alias == j }) {
-                        Text(j).tag(j)
+                    .labelsHidden()
+                    .frame(width: 300)
+                    .disabled(snapshotRoute == .unavailable)
+                    if snapshotRoute == .unavailable {
+                        Text(L("Измените маршрут вручную в ~/.ssh/config."))
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.org)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: 300, alignment: .trailing)
                     }
                 }
-                .labelsHidden()
-                .frame(width: 300)
             }
+            routeDetails
             FieldRow("Keepalive") {
                 HStack(spacing: 6) {
                     MonoField(text: $keepAliveText, placeholder: "—", width: 60)
@@ -226,6 +271,63 @@ struct HostEditorView: View {
                 Toggle(L("Переподключение возвращает в ту же сессию"), isOn: $host.tmux).toggleStyle(.checkbox)
                     .help(L("Закрытие вкладки завершает сессию; после обрыва сервер сам закроет её, если не подключиться вовремя."))
             }
+        }
+    }
+
+    /// Локализованная подсказка %h/%p: доверие к команде из конфига и запрет секретов.
+    private static let routeHint =
+        "При подключении SSH выполнит команду на Mac. Используйте только доверенную команду без секретов. %h — адрес, %p — порт."
+
+    /// Поля выбранного маршрута: хост-прыжок или однострочная команда.
+    @ViewBuilder private var routeDetails: some View {
+        switch routeKind {
+        case .jump:
+            FieldRow("ProxyJump") {
+                VStack(alignment: .trailing, spacing: 4) {
+                    Picker("ProxyJump", selection: $jumpTarget) {
+                        if jumpTarget.isEmpty {
+                            Text(L("выберите хост")).tag("").disabled(true)
+                        }
+                        ForEach(model.hosts.filter { $0.alias != originalAlias }) { h in
+                            Text("\(h.alias) (\(h.subtitle))").tag(h.alias)
+                        }
+                        if !jumpTarget.isEmpty, !model.hosts.contains(where: { $0.alias == jumpTarget }) {
+                            Text(jumpTarget).tag(jumpTarget)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 300)
+                    routeErrorLine
+                }
+            }
+        case .command:
+            FieldRow("ProxyCommand") {
+                VStack(alignment: .trailing, spacing: 4) {
+                    // Строго одна строка: директива конфига не может переноситься.
+                    MonoField(text: $routeCommand, placeholder: "ssh -W %h:%p bastion", width: 300)
+                        .lineLimit(1)
+                        .accessibilityLabel("ProxyCommand")
+                        .help(L(Self.routeHint))
+                    Text(L(Self.routeHint))
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.tx2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 300, alignment: .trailing)
+                    routeErrorLine
+                }
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder private var routeErrorLine: some View {
+        if let message = routeError ?? candidateError {
+            Text(message)
+                .font(.system(size: 11))
+                .foregroundStyle(Theme.red)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: 300, alignment: .trailing)
         }
     }
 
@@ -288,8 +390,8 @@ struct HostEditorView: View {
             Button(L("Сохранить")) { save() }
                 .buttonStyle(.relayaPrimary)
                 .keyboardShortcut(.defaultAction)
-                .disabled(validationError != nil || existingBlock?.isShared == true)
-                .help(validationError ?? "")
+                .disabled(saveDisabledReason != nil || existingBlock?.isShared == true)
+                .help(saveDisabledReason ?? "")
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 14)
@@ -298,10 +400,8 @@ struct HostEditorView: View {
 
     // MARK: - Данные
 
-    private var existingBlock: SSHConfigDocument.Block? {
-        guard let original else { return nil }
-        return document?.block(for: original.alias)
-    }
+    private var originalAlias: String? { editorSnapshot?.host.alias }
+    private var existingBlock: SSHConfigDocument.Block? { editorSnapshot?.block }
 
     private var locationText: String {
         if let block = existingBlock { return L("~/.ssh/config : строка %@", "\(block.hostLine + 1)") }
@@ -323,10 +423,93 @@ struct HostEditorView: View {
         h.proxyJump = clean(h.proxyJump)
         let port = Int(portText.trimmingCharacters(in: .whitespaces))
         // Явный «Port 22» из конфига сохраняется; новый 22 не пишется (это значение по умолчанию).
-        h.port = port == 22 && original?.port != 22 ? nil : port
+        h.port = port == 22 && editorSnapshot?.host.port != 22 ? nil : port
         h.serverAliveInterval = Int(keepAliveText.trimmingCharacters(in: .whitespaces))
         h.tags = SSHConfigParser.splitTags(h.tags.joined(separator: ","))
         return h
+    }
+
+    // MARK: - Маршрут
+
+    /// Инициализация полей маршрута из снимка, загруженного при открытии, а не из host.proxyJump.
+    private func loadRouteFromSnapshot() {
+        guard let route = editorSnapshot?.route else {
+            if let jump = host.proxyJump, !jump.isEmpty {
+                routeKind = .jump
+                jumpTarget = jump
+            }
+            return
+        }
+        snapshotRoute = route
+        switch route {
+        case .inherit: routeKind = .inherit
+        case .direct: routeKind = .direct
+        case .jump(let destination):
+            routeKind = .jump
+            jumpTarget = destination
+        case .command(let command):
+            routeKind = .command
+            routeCommand = command
+        case .unavailable:
+            // Ядро не может безопасно переписать директиву (Include, общий блок, перекрывающие Host/Match).
+            routeKind = .unavailable
+        }
+    }
+
+    private var routeError: String? {
+        switch routeKind {
+        case .jump where !Self.isRouteLine(jumpTarget):
+            return L("Укажите маршрут одной непустой строкой.")
+        case .command where !Self.isRouteLine(routeCommand):
+            return L("Укажите маршрут одной непустой строкой.")
+        default:
+            return nil
+        }
+    }
+
+    /// Директива маршрута — одна строка: без CR/LF, NUL и состоять не только из пробелов.
+    private static func isRouteLine(_ s: String) -> Bool {
+        if s.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 }) { return false }
+        return !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var chosenRouteValue: SSHBlockRoute? {
+        switch routeKind {
+        case .inherit: return .inherit
+        case .direct: return .direct
+        case .jump:
+            guard Self.isRouteLine(jumpTarget) else { return nil }
+            return .jump(jumpTarget.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .command:
+            guard Self.isRouteLine(routeCommand) else { return nil }
+            return .command(routeCommand)
+        case .unavailable: return nil
+        }
+    }
+
+    /// Маршрут для записи; nil — оставить в конфиге как есть (и если выбор совпадает со снимком).
+    private var desiredRoute: SSHBlockRoute? {
+        guard let value = chosenRouteValue, value != snapshotRoute else { return nil }
+        return value
+    }
+
+    /// Документ, который будет записан: снимок + поля хоста + выбранный маршрут. Превью и сохранение считают одно и то же.
+    private var candidate: Result<SSHConfigDocument, any Error>? {
+        guard let document, validationError == nil, routeError == nil else { return nil }
+        return Result { try document.updated(host: normalized, originalAlias: originalAlias, route: desiredRoute) }
+    }
+
+    private var candidateError: String? {
+        if case .failure(let failure) = candidate { return failure.localizedDescription }
+        return nil
+    }
+
+    /// Причина, по которой «Сохранить» недоступна: поля, маршрут, отсутствие снимка или ошибка сборки кандидата.
+    private var saveDisabledReason: String? {
+        if document == nil { return error ?? L("Не удалось прочитать ~/.ssh/config. Обновите список хостов и откройте редактор заново.") }
+        if let validationError { return validationError }
+        if let routeError { return routeError }
+        return candidateError
     }
 
     /// IdentityFile после первого.
@@ -360,7 +543,7 @@ struct HostEditorView: View {
         if h.alias.contains(where: \.isWhitespace) || SSHConfigParser.isPattern(h.alias) {
             return L("Алиас без пробелов и символов * ? !")
         }
-        if h.alias != original?.alias, model.hosts.contains(where: { $0.alias == h.alias }) {
+        if h.alias != originalAlias, document?.block(for: h.alias) != nil {
             return L("Хост «%@» уже есть", "\(h.alias)")
         }
         let p = portText.trimmingCharacters(in: .whitespaces)
@@ -371,10 +554,9 @@ struct HostEditorView: View {
     }
 
     private var diffLines: [LineDiff.Line] {
-        guard let doc = document else { return [] }
-        let old = original.map { doc.currentLines(for: $0.alias) } ?? []
-        let new = doc.renderedLines(for: normalized, replacing: original?.alias)
-        return LineDiff.diff(old, new)
+        guard let snapshot = document, case .success(let new)? = candidate else { return [] }
+        let old = originalAlias.map { snapshot.currentLines(for: $0) } ?? []
+        return LineDiff.diff(old, new.currentLines(for: normalized.alias))
     }
 
     /// Файлы приватных ключей в ~/.ssh — те, у которых рядом лежит `.pub`.
@@ -395,8 +577,12 @@ struct HostEditorView: View {
     }
 
     private func save() {
+        guard let document, case .success(let preview)? = candidate, validationError == nil, routeError == nil,
+            existingBlock?.isShared != true
+        else { return }
         do {
-            try model.save(normalized, originalAlias: original?.alias)
+            // Превью и запись идут по одному кандидату; сохранение отклоняется, если конфиг на диске изменился.
+            try model.save(normalized, originalAlias: originalAlias, preview: preview, snapshot: document)
             let account = normalized.keychainAccount
             if !storeInKeychain {
                 // Галочка снята — в Keychain для этого хоста ничего не остаётся.
@@ -412,7 +598,16 @@ struct HostEditorView: View {
         }
     }
 
-    // MARK: - Привязки к опциональным полям
+    // MARK: - Привязки полей
+
+    private var aliasInput: Binding<String> {
+        Binding(
+            get: { host.alias },
+            set: {
+                host.alias = $0
+                splitDestination($0)
+            })
+    }
 
     private func optional(_ keyPath: WritableKeyPath<SSHHost, String?>) -> Binding<String> {
         Binding(get: { host[keyPath: keyPath] ?? "" }, set: { host[keyPath: keyPath] = $0 })

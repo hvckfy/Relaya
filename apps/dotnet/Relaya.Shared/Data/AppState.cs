@@ -51,11 +51,21 @@ internal static class AppState
         LoadHosts();
     }
 
-    /// Готовый текст конфига (правка ключей) — с копией и перечитыванием хостов.
-    public static void WriteConfig(string text)
+    public static bool BindKey(string text, string key, List<string> hosts)
     {
-        SaveConfig(text);
+        if (!SshConfigFile.BindKey(ConfigPath, text, key, hosts)) return false;
         LoadHosts();
+        return true;
+    }
+
+    public static SshConfigFile.HostKeyBindingProposal ProposeHostKeyBinding(string key, string alias) =>
+        SshConfigFile.HostKeyBindingProposal.Create(ConfigPath, key, alias);
+
+    public static bool SaveHostKeyBinding(SshConfigFile.HostKeyBindingProposal proposal)
+    {
+        if (!proposal.Save()) return false;
+        LoadHosts();
+        return true;
     }
 
     public static void Remove(string alias)
@@ -65,17 +75,7 @@ internal static class AppState
         LoadHosts();
     }
 
-    // Как на Mac: перед каждой записью — копия config.relaya.bak. Запись атомарна: временный файл и File.Replace,
-    // чтобы сбой посреди записи не оставил обрезанный ~/.ssh/config.
-    private static void SaveConfig(string text)
-    {
-        Directory.CreateDirectory(SshDir);
-        var tmp = ConfigPath + ".relaya.tmp";
-        // Конфиг с Mac (UseKeychain): ядро ставит `IgnoreUnknown UseKeychain` в начало, иначе ssh.exe падает с 255.
-        File.WriteAllText(tmp, RelayaCoreMethods.ConfigForPlatform(text, ConfigPlatform.Windows));
-        if (File.Exists(ConfigPath)) File.Replace(tmp, ConfigPath, ConfigPath + ".relaya.bak", ignoreMetadataErrors: true);
-        else File.Move(tmp, ConfigPath);
-    }
+    private static void SaveConfig(string text) => SshConfigFile.Write(ConfigPath, text);
 
     // --- JSON-списки (общие с Mac) ---
 

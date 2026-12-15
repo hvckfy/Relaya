@@ -748,6 +748,14 @@
 "С другого Mac" = "From Other Mac";
 "Моя" = "Mine";
 "Отложить" = "Postpone";
+"Восстановить базу" = "Restore baseline";
+"Локальная база SSH восстановлена; повторите синхронизацию." = "The local SSH baseline was restored. Run sync again.";
+"Повреждена локальная база SSH. Можно отложить обмен или восстановить только базу из общей папки. Рабочие конфиги не изменятся." = "The local SSH baseline is damaged. Postpone sync or restore only the baseline from the shared folder. Neither live configuration will change.";
+"Сохранить повреждённую локальную базу и отложить синхронизацию." = "Keep the damaged local baseline and postpone sync.";
+"Заменить только локальную базу SSH-конфигом из общей папки. Рабочие конфиги не изменятся; затем запустите синхронизацию снова." = "Replace only the local baseline with the shared SSH configuration. Neither live configuration will change. Run sync again afterwards.";
+"Локальная база SSH не изменена, синхронизация отложена." = "The local SSH baseline was not changed. Sync was postponed.";
+"Восстановите SSH-конфиг в общей папке, прежде чем заменять локальную базу." = "Repair the shared SSH configuration before replacing the local baseline.";
+"Восстановление локальной базы SSH больше не требуется; повторите синхронизацию." = "Baseline recovery is no longer needed. Run sync again.";
 "Синхронизация…" = "Syncing…";
 "Ошибка синхронизации" = "Sync Error";
 "Синхронизировать" = "Sync";
@@ -795,7 +803,7 @@
 "Хосты…" = "Hosts…";
 "git-сервер" = "git server";
 "Хосты, которые ходят с %@" = "Hosts that use %@";
-"Для выбранных в ~/.ssh/config ставится IdentityFile этого ключа и IdentitiesOnly yes — ssh не будет перебирать другие ключи агента. Перед записью делается копия config.bak." = "For the selected hosts ~/.ssh/config gets IdentityFile for this key and IdentitiesOnly yes, so ssh stops trying the agent's other keys. config.bak is saved first.";
+"Для выбранных в ~/.ssh/config ставится IdentityFile этого ключа и IdentitiesOnly yes — ssh не будет перебирать другие ключи агента. Прежняя конфигурация сохраняется в config.bak." = "For the selected hosts ~/.ssh/config gets IdentityFile for this key and IdentitiesOnly yes, so ssh stops trying the agent's other keys. The previous configuration is saved in config.bak.";
 "Для выбранных в ~/.ssh/config ставится IdentityFile этого ключа и IdentitiesOnly yes — ssh не будет перебирать другие ключи агента. Перед записью делается копия config.relaya.bak." = "For the selected hosts ~/.ssh/config gets IdentityFile for this key and IdentitiesOnly yes, so ssh stops trying the agent's other keys. config.relaya.bak is saved first.";
 "Добавить сервер" = "Add a server";
 "tmux: закрывать брошенные сессии через, мин" = "tmux: close abandoned sessions after, min";
@@ -1406,3 +1414,32 @@
 "Диск %@ отключён: сервер не принял пароль или ключ." = "Disk %@ was disconnected: the server did not accept the password or key.";
 "запрещено: сервер не принял вход" = "denied: the server refused the login";
 "Не удалось сохранить состояние входа: %@" = "Could not save the login state: %@";
+
+/* Host route: editor picker, validation, detail card (Е: ProxyJump/ProxyCommand) */
+"Маршрут" = "Route";
+"Тип маршрута" = "Route type";
+"Не задан в этом блоке" = "Not set in this block";
+"Через команду (ProxyCommand)" = "Through command (ProxyCommand)";
+"Требует ручной настройки" = "Manual configuration required";
+"выберите хост" = "choose a host";
+"Команда — см. ~/.ssh/config" = "Command — see ~/.ssh/config";
+"При подключении SSH выполнит команду на Mac. Используйте только доверенную команду без секретов. %h — адрес, %p — порт." = "SSH runs this command on your Mac when connecting. Use only a trusted command without secrets. %h is the host and %p is the port.";
+"Укажите маршрут одной непустой строкой." = "Set the route as a single non-empty line.";
+"Измените маршрут вручную в ~/.ssh/config." = "Edit the route manually in ~/.ssh/config.";
+"none отключает прокси. Выберите прямое подключение." = "none disables the proxy. Select the direct connection option instead.";
+"Нельзя подтвердить потоковый режим. Проверьте маршрут и ProxyUseFdpass вручную в ~/.ssh/config." = "Cannot establish stream mode. Check the route and ProxyUseFdpass manually in ~/.ssh/config.";
+"Блок содержит Include. Измените директивы вручную в ~/.ssh/config." = "This block contains Include. Edit its directives manually in ~/.ssh/config.";
+"Конфигурация изменилась. Откройте редактор заново и проверьте изменения." = "The configuration changed. Reopen the editor and review the changes.";
+"Конфигурация сохранена, но не удалось обновить резервную копию. Предыдущая конфигурация сохранена в закрытом файле: %@" = "The configuration was saved, but the backup could not be updated. The previous configuration is stored in this private file: %@";
+"Не удалось прочитать ~/.ssh/config. Обновите список хостов и откройте редактор заново." = "Couldn't read ~/.ssh/config. Reload the hosts and open the editor again.";
+"Синхронизация хостов остановлена: конфигурация содержит Include" = "Host sync stopped because the SSH configuration contains Include.";
+"Синхронизация хостов остановлена: алиас объявлен несколько раз" = "Host sync stopped because an alias occurs more than once.";
+"Конфигурация SSH изменилась: удаление отменено" = "The SSH configuration changed. Deletion was cancelled.";
+"Откройте актуальную карточку SSH-хоста и удалите его локально. Очередь удалений не изменена." = "Open the current SSH host card and delete it locally. The deletion queue has not changed.";
+"Синхронизация хостов остановлена: общий блок содержит шаблон Host" = "Host sync stopped because a shared Host block contains a pattern.";
+"Показать скрытый IP-адрес" = "Show hidden IP address";
+"Скрыть IP-адрес в боковой панели" = "Hide IP address in sidebar";
+"Алиас объявлен несколько раз. Измените ~/.ssh/config вручную." = "The alias occurs more than once. Edit ~/.ssh/config manually.";
+"Сложная строка Host. Измените ~/.ssh/config вручную." = "The Host line uses unsupported syntax. Edit ~/.ssh/config manually.";
+"Укажите один буквальный алиас Host без кавычек и шаблонов." = "Enter one literal Host alias without quotes or patterns.";
+"Сложная строка IdentityFile. Измените ~/.ssh/config вручную." = "The IdentityFile value cannot be written safely. Edit ~/.ssh/config manually.";

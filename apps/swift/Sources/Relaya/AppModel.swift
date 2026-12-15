@@ -124,6 +124,7 @@ final class AppModel {
     var showOnboarding = !UserDefaults.standard.bool(forKey: "onboardingDone") && !RelayaPaths.isDemo
 
     var hosts: [SSHHost] = []
+    private(set) var configDocument: SSHConfigDocument?
     var loadError: String?
     var searchText = ""
     /// Выбранные метки: показываются хосты, у которых есть все из них.
@@ -254,7 +255,20 @@ final class AppModel {
     var activeSessionID: Session.ID?
 
     var editor: EditorRequest?
-    var pendingDelete: SSHHost?
+    struct HostDeletion {
+        let alias: String
+        let snapshot: SSHConfigDocument
+    }
+
+    var pendingDelete: HostDeletion?
+
+    func confirmDeletion(of host: SSHHost) {
+        guard let configDocument else {
+            alertMessage = L("Не удалось прочитать ~/.ssh/config. Обновите список хостов и откройте редактор заново.")
+            return
+        }
+        pendingDelete = HostDeletion(alias: host.alias, snapshot: configDocument)
+    }
     var alertMessage: String?
     /// Удаление, ждущее подтверждения (UI-M1).
     var pendingRemoval: PendingDelete?
@@ -277,7 +291,21 @@ final class AppModel {
         didSet { UserDefaults.standard.set(Array(collapsedGroups), forKey: "collapsedGroups") }
     }
 
-    var selectedHost: SSHHost? { hosts.first { $0.id == selectedHostID } }
+    var hiddenAddressCards = SSHHostPresentation.hidden() {
+        didSet { SSHHostPresentation.saveHidden(hiddenAddressCards) }
+    }
+
+    var hostCards: [SSHHost] { SSHHostPresentation.cards(hosts, hiding: hiddenAddressCards) }
+
+    func hideAddressCard(_ alias: String) {
+        guard SSHHostPresentation.isAddress(alias) else { return }
+        hiddenAddressCards.insert(alias)
+        if selectedHostID == alias { selectedHostID = nil }
+    }
+
+    func actionHost(_ id: String?) -> SSHHost? { SSHHostPresentation.actionHost(id, in: hosts) }
+
+    var selectedHost: SSHHost? { actionHost(selectedHostID) }
     var selectedDesktop: RemoteDesktop? { desktops.first { $0.id == selectedDesktopID } }
 
     /// Рабочие столы VNC и RDP с учётом поиска.
@@ -378,7 +406,7 @@ final class AppModel {
     var groupedHosts: [(name: String, hosts: [SSHHost])] {
         let query = searchText.trimmingCharacters(in: .whitespaces).lowercased()
         let wanted = Set(tagFilter.map { $0.lowercased() })
-        let visible = hosts.filter { host in
+        let visible = hostCards.filter { host in
             guard !host.isGitService else { return false }
             let tags = Set(host.tags.map { $0.lowercased() })
             guard wanted.isSubset(of: tags) else { return false }
@@ -409,29 +437,54 @@ final class AppModel {
             alertMessage = L("Не удалось прочитать файлы данных — они не перезаписаны, а отложены рядом:") + "\n" + moved.joined(separator: "\n")
         }
         do {
-            hosts = SSHConfigParser.parse(try store.loadDocument().text)
+            let document = try store.loadDocument()
+            configDocument = document
+            hosts = SSHConfigParser.parse(document.text)
             loadError = nil
         } catch {
+            configDocument = nil
             loadError = error.localizedDescription
         }
     }
 
     // MARK: - Хосты
 
+    func persistConfig(_ document: SSHConfigDocument, replacing snapshot: SSHConfigDocument? = nil, backup: Bool = true) throws {
+        do {
+            if let snapshot {
+                try store.save(document, replacing: snapshot)
+            } else {
+                try store.save(document, backup: backup)
+            }
+        } catch let warning as SSHConfigStore.CommittedButBackupPublicationFailed {
+            alertMessage = warning.localizedDescription
+        }
+    }
+
     func save(_ host: SSHHost, originalAlias: String?) throws {
-        var doc = try store.loadDocument()
+        let snapshot = try store.loadDocument()
+        var doc = snapshot
         try doc.upsert(host, originalAlias: originalAlias)
-        try store.save(doc)
+        try persistConfig(doc)
+        didSave(host, originalAlias: originalAlias, snapshot: snapshot)
+    }
+
+    func save(_ host: SSHHost, originalAlias: String?, preview: SSHConfigDocument, snapshot: SSHConfigDocument) throws {
+        try persistConfig(preview, replacing: snapshot)
+        didSave(host, originalAlias: originalAlias, snapshot: snapshot)
+    }
+
+    private func didSave(_ host: SSHHost, originalAlias: String?, snapshot: SSHConfigDocument) {
+        // Без подтверждённого снимка переносить пароль небезопасно.
         // Пароль привязан к адресу — при смене адреса/пользователя/порта переносим его.
         // Запись Keychain общая для всех хостов с тем же user@адрес:порт: копируем, только если у нового адреса
         // пароля нет, а старую удаляем, только если ею больше никто не пользуется.
-        if let originalAlias, let old = hosts.first(where: { $0.alias == originalAlias }),
-            old.keychainAccount != host.keychainAccount,
-            let pw = try? keychain.password(for: old.keychainAccount)
+        if let originalAlias, let old = try? SSHHostEditorSnapshot(document: snapshot, alias: originalAlias),
+            !old.block.isShared, old.credentialAccount != host.keychainAccount,
+            let pw = try? keychain.password(for: old.credentialAccount)
         {
             if !keychain.hasPassword(for: host.keychainAccount) { try? keychain.setPassword(pw, for: host.keychainAccount) }
-            let stillUsed = hosts.contains { $0.alias != originalAlias && $0.keychainAccount == old.keychainAccount }
-            if !stillUsed { try? keychain.deletePassword(for: old.keychainAccount) }
+            if !old.sharesCredentialAccount { try? keychain.deletePassword(for: old.credentialAccount) }
         }
         reloadHosts()
         selectedHostID = host.alias
@@ -439,9 +492,9 @@ final class AppModel {
 
     /// Только строка `# relaya:` хоста — директивы блока не трогаются (смена группы, ОС).
     private func saveMeta(_ host: SSHHost, backup: Bool = true) throws {
-        var doc = try store.loadDocument()
+        guard var doc = configDocument else { throw SSHConfigDocument.EditError.stalePreview }
         try doc.setMeta(of: host)
-        try store.save(doc, backup: backup)
+        try persistConfig(doc, backup: backup)
         reloadHosts()
     }
 
@@ -463,12 +516,12 @@ final class AppModel {
         if collapsedGroups.contains(group) { collapsedGroups.remove(group) } else { collapsedGroups.insert(group) }
     }
 
-    func delete(_ host: SSHHost) {
+    func delete(_ request: HostDeletion) {
         do {
-            var doc = try store.loadDocument()
-            try doc.remove(alias: host.alias)
-            try store.save(doc)
-            if selectedHostID == host.id { selectedHostID = nil }
+            var doc = request.snapshot
+            try doc.remove(alias: request.alias)
+            try persistConfig(doc, replacing: request.snapshot)
+            if selectedHostID == request.alias { selectedHostID = nil }
             reloadHosts()
         } catch {
             alertMessage = error.localizedDescription

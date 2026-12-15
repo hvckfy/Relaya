@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Unit-тесты чистой логики Relaya.Shared (без WinUI и ядра): форматтеры, распознавание запроса пароля, раскладки. -->
+  <!-- Без WinUI. Тесты привязки ключей подключаются при передаче пути к собранному ядру. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
@@ -13,5 +13,17 @@
   <ItemGroup>
     <Compile Include="..\Relaya.Shared\Platform\Format.cs" Link="Shared\Format.cs" />
     <Compile Include="..\Relaya.Shared\Platform\PasswordPrompt.cs" Link="Shared\PasswordPrompt.cs" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(RelayaCoreLibrary)' != ''">
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RelayaCoreBindings Condition="'$(RelayaCoreBindings)' == ''">..\Relaya.Shared\Core\relaya_core.cs</RelayaCoreBindings>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(RelayaCoreLibrary)' == ''">
+    <Compile Remove="KeyBindingTests.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(RelayaCoreLibrary)' != ''">
+    <Compile Include="..\Relaya.Shared\Data\SshConfigFile.cs" Link="Shared\SshConfigFile.cs" />
+    <Compile Include="$(RelayaCoreBindings)" Link="Shared\relaya_core.cs" />
+    <None Include="$(RelayaCoreLibrary)" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

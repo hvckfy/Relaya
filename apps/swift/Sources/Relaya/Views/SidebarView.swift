@@ -58,6 +58,14 @@ struct SidebarView: View {
                 if model.hosts.isEmpty {
                     Button(L("Добавить хост")) { model.add(nil) }.buttonStyle(.link)
                 }
+                if !model.hiddenAddressCards.isEmpty {
+                    Menu(L("Показать скрытый IP-адрес")) {
+                        ForEach(model.hiddenAddressCards.sorted(), id: \.self) { alias in
+                            Button(alias) { model.hiddenAddressCards.remove(alias) }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                }
             } header: {
                 Text(L("Хосты"))
             }
@@ -105,7 +113,7 @@ struct SidebarView: View {
         } primaryAction: { items in
             guard items.count == 1, let item = items.first else { return }
             switch item {
-            case .host(let id): if let h = model.hosts.first(where: { $0.id == id }) { model.connect(h) }
+            case .host(let id): if let h = model.actionHost(id) { model.connect(h) }
             case .desktop(let id): if let d = model.desktops.first(where: { $0.id == id }) { model.openDesktop(d) }
             case .tool: break
             }
@@ -121,7 +129,7 @@ struct SidebarView: View {
     @ViewBuilder private func menu(for item: SidebarItem) -> some View {
         switch item {
         case .host(let id):
-            if let host = model.hosts.first(where: { $0.id == id }) { HostMenuItems(host: host) }
+            if let host = model.actionHost(id) { HostMenuItems(host: host) }
         case .desktop(let id):
             if let d = model.desktops.first(where: { $0.id == id }) {
                 Button(L("Подключить")) { model.openDesktop(d) }
@@ -191,7 +199,10 @@ struct HostMenuItems: View {
             }
         }
         Divider()
-        Button(L("Удалить…"), role: .destructive) { model.pendingDelete = host }
+        if SSHHostPresentation.isAddress(host.alias) {
+            Button(L("Скрыть IP-адрес в боковой панели")) { model.hideAddressCard(host.alias) }
+        }
+        Button(L("Удалить…"), role: .destructive) { model.confirmDeletion(of: host) }
     }
 }
 

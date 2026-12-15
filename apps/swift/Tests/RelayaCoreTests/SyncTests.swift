@@ -70,6 +70,83 @@ struct SyncTests {
         #expect(try Sync.import(p, paths: paths(b), from: repo).isEmpty)
     }
 
+    @Test func swiftSaveAndRustImportPreserveBothWriterOrders() throws {
+        let local = tempDir(), repo = tempDir()
+        defer {
+            try? FileManager.default.removeItem(at: local)
+            try? FileManager.default.removeItem(at: repo)
+        }
+        let store = SSHConfigStore(url: local.appending(path: "config"))
+        var profile = Sync.Profile(name: "fixture")
+        profile.items = [.sshConfig]
+        try FileManager.default.createDirectory(at: repo.appending(path: "ssh"), withIntermediateDirectories: false)
+        try Data("Host from-sync\n    User remote\n".utf8).write(to: repo.appending(path: "ssh/config"))
+        let original = "Host keep\n    User local\n"
+        for swiftFirst in [false, true] {
+            try Data(original.utf8).write(to: store.url)
+            let snapshot = try store.loadDocument()
+            var edit = snapshot
+            try edit.upsert(SSHHost(alias: "added"), originalAlias: nil)
+            if swiftFirst { try store.save(edit, replacing: snapshot) }
+            _ = try Sync.import(profile, paths: paths(local), from: repo)
+            if !swiftFirst {
+                #expect(throws: SSHConfigDocument.EditError.stalePreview) { try store.save(edit, replacing: snapshot) }
+            }
+            let previous = swiftFirst ? edit.text : original
+            #expect(try store.loadDocument().text == previous + "\nHost from-sync\n    User remote\n")
+            #expect(try Data(contentsOf: store.backupURL) == Data(previous.utf8))
+        }
+    }
+
+    @Test func keyAssignmentDoesNotRemoveAKeyOnlyHostImportedAfterOpening() throws {
+        let local = tempDir(), repo = tempDir()
+        defer {
+            try? FileManager.default.removeItem(at: local)
+            try? FileManager.default.removeItem(at: repo)
+        }
+        let store = SSHConfigStore(url: local.appending(path: "config"))
+        let key = "fixture-key"
+        try Data("Host first\n    IdentityFile fixture-key\n".utf8).write(to: store.url)
+        let opened = try KeyHosts.Assignment(store: store, key: key)
+        let selected = opened.aliases.filter(opened.selected.contains)
+        try FileManager.default.createDirectory(at: repo.appending(path: "ssh"), withIntermediateDirectories: false)
+        try Data("Host imported\n    IdentityFile fixture-key\n".utf8).write(to: repo.appending(path: "ssh/config"))
+        _ = try Sync.import(Sync.Profile(name: "synthetic"), paths: paths(local), from: repo)
+        let after = try Data(contentsOf: store.url)
+        let backup = try Data(contentsOf: store.backupURL)
+        #expect(throws: SSHConfigDocument.EditError.stalePreview) { try opened.save(selected, to: store) }
+        #expect(try Data(contentsOf: store.url) == after)
+        #expect(try Data(contentsOf: store.backupURL) == backup)
+        #expect(KeyHosts.hosts(String(decoding: after, as: UTF8.self), key: key) == ["first", "imported"])
+    }
+
+    @Test func checkedAssignmentDoesNotPublishRefusalsOrNoops() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SSHConfigStore(url: dir.appending(path: "config"))
+        let simple = "Host box\n    IdentityFile k\n"
+        let ambiguous = Data((simple + "Host \"box\" peer\n    User first\n").utf8)
+        let backup = Data([255, 0, 42])
+        try ambiguous.write(to: store.url)
+        try backup.write(to: store.backupURL)
+        func save() throws {
+            let opened = try KeyHosts.Assignment(store: store, key: "k")
+            #expect(opened.selected == ["box"])
+            try opened.save(["box"], to: store)
+        }
+        #expect(throws: SSHConfigDocument.EditError.manualEdit("Алиас объявлен несколько раз. Измените ~/.ssh/config вручную.")) { try save() }
+        #expect(try Data(contentsOf: store.url) == ambiguous)
+        #expect(try Data(contentsOf: store.backupURL) == backup)
+        try Data(simple.utf8).write(to: store.url)
+        try save()
+        let repaired = Data((simple + "    IdentitiesOnly yes\n").utf8)
+        #expect(try Data(contentsOf: store.url) == repaired)
+        #expect(try Data(contentsOf: store.backupURL) == Data(simple.utf8))
+        try save()
+        #expect(try Data(contentsOf: store.url) == repaired)
+        #expect(try Data(contentsOf: store.backupURL) == Data(simple.utf8))
+    }
+
     @Test func keysOnlyForProfileHosts() throws {
         let ssh = tempDir(), repo = tempDir(), other = tempDir()
         try Data("PRIVATE".utf8).write(to: ssh.appending(path: "id_web"))

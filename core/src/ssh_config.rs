@@ -147,7 +147,60 @@ pub(crate) struct Meta {
 
 /// `Host a b` → `["a", "b"]`.
 pub(crate) fn aliases(value: &str) -> Vec<String> {
-    value.split_whitespace().map(str::to_string).collect()
+    simple_host_names(value).unwrap_or_else(|| value.split_whitespace().map(str::to_string).collect())
+}
+
+pub(crate) fn simple_host_names(value: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for token in value.split_ascii_whitespace() {
+        if token.starts_with('#') {
+            break;
+        }
+        let name = match token.chars().next()? {
+            q @ ('"' | '\'') => token.strip_prefix(q)?.strip_suffix(q)?,
+            _ => token,
+        };
+        if name.is_empty()
+            || name.contains(['"', '\'', '\\'])
+            || name.starts_with('#')
+            || name.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        names.push(name.to_owned());
+    }
+    Some(names)
+}
+
+pub(crate) fn unique_host_blocks(
+    lines: impl Iterator<Item = impl AsRef<str>>,
+    affected: &std::collections::HashSet<String>,
+) -> Result<(), CoreError> {
+    if affected.is_empty() {
+        return Ok(());
+    }
+    let mut counts = std::collections::HashMap::new();
+    let mut touched = std::collections::HashSet::new();
+    for line in lines {
+        let (key, value) = split_key_value(line.as_ref().trim());
+        if key != "host" {
+            continue;
+        }
+        let names = simple_host_names(&value)
+            .ok_or_else(|| CoreError::Io("Сложная строка Host. Измените ~/.ssh/config вручную.".into()))?;
+        let relevant = names.iter().any(|name| affected.contains(&name.to_ascii_lowercase()));
+        for name in names {
+            let name = name.to_ascii_lowercase();
+            if relevant {
+                touched.insert(name.clone());
+            }
+            *counts.entry(name).or_insert(0usize) += 1;
+        }
+    }
+    if touched.iter().any(|name| counts[name] != 1) {
+        return Err(CoreError::Io("Алиас объявлен несколько раз. Измените ~/.ssh/config вручную.".into()));
+    }
+    Ok(())
 }
 
 #[uniffi::export]
@@ -172,12 +225,23 @@ pub(crate) fn strip_comment(line: &str) -> &str {
 
 /// `Key value`, `Key=value`, `Key = "value"`, `Key value # заметка` → (ключ в нижнем регистре, значение).
 pub(crate) fn split_key_value(line: &str) -> (String, String) {
-    let line = if line.trim_start().starts_with('#') { line } else { strip_comment(line) };
     let is_sep = |c: char| c.is_whitespace() || c == '=';
+    let end = line.find(is_sep).unwrap_or(line.len());
+    let mut key = line[..end].to_lowercase();
+    key.retain(|c| c != '"');
+    if key == "host" {
+        let body = line[end..].trim_start();
+        return (key, body.strip_prefix('=').unwrap_or(body).trim().to_owned());
+    }
+    if key == "proxycommand" {
+        let body = line[end..].trim_start_matches([' ', '\t']);
+        let body = body.strip_prefix('=').unwrap_or(body).trim_start_matches([' ', '\t']).trim_end_matches('\r');
+        return (key, body.to_owned());
+    }
+    let line = if line.trim_start().starts_with('#') { line } else { strip_comment(line) };
     match line.find(is_sep) {
-        None => (line.to_lowercase(), String::new()),
+        None => (key, String::new()),
         Some(i) => {
-            let key = line[..i].to_lowercase();
             let mut value = line[i..].trim_matches(is_sep).to_string();
             if value.chars().count() >= 2 && value.starts_with('"') && value.ends_with('"') {
                 value = value[1..value.len() - 1].to_string();
@@ -275,6 +339,17 @@ fn check_host(h: &SshHost) -> Result<(), CoreError> {
         if v.contains(['\n', '\r']) {
             return Err(CoreError::InvalidValue(v.clone()));
         }
+    }
+    check_literal_alias(&h.alias)
+}
+
+pub(crate) fn check_literal_alias(alias: &str) -> Result<(), CoreError> {
+    if alias.is_empty()
+        || alias.starts_with(['#', '=', '-'])
+        || alias.contains(['"', '\'', '\\', '*', '?', '!', ','])
+        || alias.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CoreError::Io("Укажите один буквальный алиас Host без кавычек и шаблонов.".into()));
     }
     Ok(())
 }
@@ -529,7 +604,11 @@ impl Document {
                 add("AddKeysToAgent", Some("yes".into()));
             }
         }
-        add("ProxyJump", host.proxy_jump.clone());
+        let old_jump = old_body.iter().map(|l| split_key_value(l.trim())).find(|(k, _)| k == "proxyjump");
+        let preserve_jump = old_jump.as_ref().map(|(_, v)| v) == host.proxy_jump.as_ref();
+        if !preserve_jump {
+            add("ProxyJump", host.proxy_jump.clone());
+        }
         // Явный выбор в редакторе (bool) важнее сырого значения из конфига; без выбора остаётся как в конфиге.
         let tri = |raw: &Option<String>, flag: Option<bool>| {
             flag.map(|b| if b { "yes" } else { "no" }.to_string()).or_else(|| raw.clone())
@@ -544,7 +623,7 @@ impl Document {
                 continue;
             }
             let (key, _) = split_key_value(t);
-            if t.starts_with('#') || !MANAGED.contains(&key.as_str()) {
+            if t.starts_with('#') || !MANAGED.contains(&key.as_str()) || (key == "proxyjump" && preserve_jump) {
                 out.push(raw.clone());
             }
         }
@@ -563,19 +642,59 @@ impl Document {
         platform: ConfigPlatform,
     ) -> Result<(), CoreError> {
         check_host(host)?;
-        if Some(host.alias.as_str()) != original_alias && self.block(&host.alias).is_some() {
+        let affected = original_alias.into_iter().chain([host.alias.as_str()]).map(str::to_ascii_lowercase).collect();
+        unique_host_blocks(self.lines.iter(), &affected)?;
+        if !original_alias.is_some_and(|alias| alias.eq_ignore_ascii_case(&host.alias))
+            && self.lines.iter().any(|line| {
+                let (key, value) = split_key_value(line.trim());
+                key == "host" && aliases(&value).iter().any(|name| name.eq_ignore_ascii_case(&host.alias))
+            })
+        {
             return Err(CoreError::AliasTaken(host.alias.clone()));
         }
-        let rendered = self.rendered_lines_for(host, original_alias, platform);
         match original_alias {
             Some(orig) => {
                 let b = self.block(orig).ok_or_else(|| CoreError::NotFound(orig.to_string()))?;
                 if b.is_shared {
                     return Err(CoreError::SharedBlock(orig.to_string()));
                 }
+                if platform == ConfigPlatform::Macos {
+                    let body = &self.lines[b.host_line as usize..b.end as usize];
+                    if let Some(mut old) =
+                        parse_config(self.lines[b.start as usize..b.end as usize].join("\n")).into_iter().next()
+                    {
+                        if old == *host {
+                            return Ok(());
+                        }
+                        old.group.clone_from(&host.group);
+                        old.tags.clone_from(&host.tags);
+                        old.color.clone_from(&host.color);
+                        old.tmux = host.tmux;
+                        old.os = host.os;
+                        if old == *host {
+                            *self = Document::new(&config_set_meta(
+                                self.text(),
+                                orig.into(),
+                                host.group.clone(),
+                                host.tags.clone(),
+                                host.color.clone(),
+                                host.os,
+                                host.tmux,
+                            )?);
+                            return Ok(());
+                        }
+                    }
+                    if body.iter().any(|line| split_key_value(line.trim()).0 == "include") {
+                        return Err(CoreError::Io(
+                            "Блок содержит Include. Измените директивы вручную в ~/.ssh/config.".into(),
+                        ));
+                    }
+                }
+                let rendered = self.rendered_lines_for(host, original_alias, platform);
                 self.lines.splice(b.start as usize..b.end as usize, rendered);
             }
             None => {
+                let rendered = self.rendered_lines_for(host, original_alias, platform);
                 if self.lines.last().map(|l| !l.trim().is_empty()).unwrap_or(false) {
                     self.lines.push(String::new());
                 }
@@ -586,6 +705,7 @@ impl Document {
     }
 
     pub fn remove(&mut self, alias: &str) -> Result<(), CoreError> {
+        unique_host_blocks(self.lines.iter(), &[alias.to_ascii_lowercase()].into_iter().collect())?;
         let b = self.block(alias).ok_or_else(|| CoreError::NotFound(alias.to_string()))?;
         if b.is_shared {
             return Err(CoreError::SharedBlock(alias.to_string()));
@@ -617,6 +737,146 @@ impl Document {
 
 // MARK: - API для клиентов (функции над текстом)
 
+/// Local directives of one host block, not the effective system-wide configuration.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum BlockRoute {
+    Inherit,
+    Direct,
+    Jump { destination: String },
+    Command { command: String },
+    Unavailable,
+}
+
+fn route_block(doc: &Document, alias: &str, stream_command: bool) -> Option<Block> {
+    let b = doc.block(alias)?;
+    if b.is_shared || is_pattern(alias.into()) {
+        return None;
+    }
+    let header = b.host_line as usize;
+    let mut could_apply = true;
+    let mut definitely_applies = true;
+    let mut fdpass_no_obtained = false;
+    let mut complex_host_selection = false;
+    let mut unchecked_fdpass = false;
+    for (i, line) in doc.lines.iter().enumerate() {
+        let (key, value) = split_key_value(line.trim());
+        if stream_command && !fdpass_no_obtained {
+            complex_host_selection |= matches!(key.as_str(), "hostname" | "canonicalizehostname" | "match" | "include");
+            unchecked_fdpass |= key == "include" || (key == "proxyusefdpass" && !value.eq_ignore_ascii_case("no"));
+        }
+        match key.as_str() {
+            "host" => {
+                let names = simple_host_names(&value)?;
+                if i != header && names.iter().any(|a| a.eq_ignore_ascii_case(alias)) {
+                    return None;
+                }
+                definitely_applies = i == header || names == ["*"];
+                could_apply = definitely_applies || names.into_iter().any(is_pattern);
+            }
+            "match" => {
+                definitely_applies = false;
+                could_apply = true;
+            }
+            "include" if could_apply && (i < b.end as usize || (stream_command && !fdpass_no_obtained)) => return None,
+            "proxycommand" | "proxyjump" if could_apply && i < header => return None,
+            "proxyusefdpass" if stream_command && could_apply && !fdpass_no_obtained => {
+                if !value.eq_ignore_ascii_case("no") {
+                    return None;
+                }
+                fdpass_no_obtained = definitely_applies;
+            }
+            _ => {}
+        }
+    }
+    // A reparse may select another literal Host. Only a first-pass no survives that ambiguity.
+    if complex_host_selection && unchecked_fdpass && !fdpass_no_obtained {
+        return None;
+    }
+    Some(b)
+}
+
+fn effective_command(body: &str) -> &str {
+    body.trim_start_matches([' ', '\t', '=']).trim_end_matches([' ', '\t', '\x0c'])
+}
+
+fn local_route(line: &str) -> Option<BlockRoute> {
+    let (key, value) = split_key_value(line.trim_start());
+    match key.as_str() {
+        "proxyjump" => Some(BlockRoute::Jump { destination: value }),
+        "proxycommand" if effective_command(&value).eq_ignore_ascii_case("none") => Some(BlockRoute::Direct),
+        "proxycommand" => Some(BlockRoute::Command { command: value }),
+        _ => None,
+    }
+}
+
+/// Inspect without evaluating Include, Match, tokens, or commands.
+#[uniffi::export]
+pub fn config_block_route(text: String, alias: String) -> BlockRoute {
+    let d = Document::new(&text);
+    let Some(b) = route_block(&d, &alias, false) else { return BlockRoute::Unavailable };
+    let mut routes = d.lines[b.host_line as usize + 1..b.end as usize].iter().filter_map(|s| local_route(s));
+    let first = routes.next().unwrap_or(BlockRoute::Inherit);
+    if matches!(&first, BlockRoute::Jump { destination } if destination.eq_ignore_ascii_case("none")) {
+        // ProxyJump none suppresses later jumps, but not a subsequent ProxyCommand.
+        return routes.find(|r| matches!(r, BlockRoute::Command { .. } | BlockRoute::Direct)).unwrap_or(first);
+    }
+    first
+}
+
+/// Replace only proxy directives, leaving the rest of the document in place.
+#[uniffi::export]
+pub fn config_set_block_route(text: String, alias: String, route: BlockRoute) -> Result<String, CoreError> {
+    let mut d = Document::new(&text);
+    let stream = matches!(route, BlockRoute::Command { .. });
+    let b = route_block(&d, &alias, stream).ok_or_else(|| {
+        let message = if stream {
+            "Нельзя подтвердить потоковый режим. Проверьте маршрут и ProxyUseFdpass вручную в ~/.ssh/config."
+        } else {
+            "Измените маршрут вручную в ~/.ssh/config."
+        };
+        CoreError::Io(message.into())
+    })?;
+    let directive = match route {
+        BlockRoute::Inherit => None,
+        BlockRoute::Direct => Some(("ProxyCommand", "none".into())),
+        BlockRoute::Command { command } => {
+            if effective_command(&command).eq_ignore_ascii_case("none") {
+                return Err(CoreError::Io("none отключает прокси. Выберите прямое подключение.".into()));
+            }
+            if effective_command(&command).is_empty() {
+                return Err(CoreError::Io("Укажите маршрут одной непустой строкой.".into()));
+            }
+            Some(("ProxyCommand", command))
+        }
+        BlockRoute::Jump { destination } => Some(("ProxyJump", destination)),
+        BlockRoute::Unavailable => return Err(CoreError::Io("Route requires manual configuration".into())),
+    };
+    let mut replacement = match directive {
+        Some((_, ref v)) if v.trim().is_empty() || v.contains(['\n', '\r', '\0']) => {
+            return Err(CoreError::Io("Invalid single-line route".into()))
+        }
+        Some((key, v)) => Some(format!("    {key} {v}")),
+        None => None,
+    };
+    let start = b.host_line as usize + 1;
+    let end = b.end as usize;
+    let mut body = Vec::new();
+    for line in &d.lines[start..end] {
+        if local_route(line).is_some() {
+            body.extend(replacement.take());
+        } else {
+            body.push(line.clone());
+        }
+    }
+    body.extend(replacement);
+    d.lines.splice(start..end, body);
+    let mut out = d.text();
+    if !text.ends_with('\n') {
+        out.pop();
+    }
+    Ok(out)
+}
+
 /// Поменять только строку `# relaya:` над блоком `alias`; сам блок и незнакомые ключи метаданных не трогаются.
 /// Нет метаданных — строка убирается. Общий блок `Host a b` разрешён: метаданные у блока одни.
 #[uniffi::export]
@@ -636,6 +896,7 @@ pub fn config_set_meta(
     }
     let mut d = Document::new(&text);
     let b = d.block(&alias).ok_or_else(|| CoreError::NotFound(alias.clone()))?;
+    unique_host_blocks(d.lines.iter(), &[alias.to_ascii_lowercase()].into_iter().collect())?;
     let (start, host_line) = (b.start as usize, b.host_line as usize);
     let extra: Vec<String> = if start < host_line {
         let body = d.lines[start].trim().trim_start_matches('#').trim();
@@ -753,6 +1014,44 @@ pub fn config_lines(text: String) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn quoted_names_collide_and_uncertain_headers_block_mutation() {
+        let host = parse_config("Host BOX\n    User new\n".into()).remove(0);
+        assert!(Document::new("Host \"box\"\n    User old\n").upsert(&host, None).is_err());
+        let text = "Host box\n    User old\nHost bo\"x\" peer\n    Port 2202\n";
+        assert!(Document::new(text).remove("box").is_err());
+        assert!(config_set_meta(text.into(), "box".into(), None, vec![], None, None, false).is_err());
+        assert_eq!(
+            parse_config("Host \"box\" 'peer' # ignored\n    User a\n".into())
+                .iter()
+                .map(|h| h.alias.as_str())
+                .collect::<Vec<_>>(),
+            ["box", "peer"]
+        );
+    }
+
+    #[test]
+    fn upsert_requires_one_serializable_literal_alias() {
+        let text = "Host box\n    User first\n";
+        for alias in [
+            "\"box\"", "'box'", "#box", "=box", "bo\\x", "bo*", "?ox", "!box", "a,b", "", "-o", "box peer", "a\tb",
+            "x\0y",
+        ] {
+            let mut doc = Document::new(text);
+            assert!(doc.upsert(&SshHost::new(alias), None).is_err(), "{alias:?}");
+            assert!(doc.upsert(&SshHost::new(alias), Some("box")).is_err());
+            assert_eq!(doc.text(), text);
+        }
+        for alias in ["db-01.lab", "box_2", "2001:db8::1", "git@legacy", "box#tag"] {
+            let mut doc = Document::new(text);
+            doc.upsert(&SshHost::new(alias), None).unwrap();
+            assert!(doc.block(alias).is_some());
+        }
+        let mut quoted = Document::new("Host \"box\"\n    User first\n");
+        quoted.upsert(&SshHost::new("box"), Some("box")).unwrap();
+        assert!(quoted.block("box").is_some());
+    }
+
     const SAMPLE: &str = "# relaya: group=\"мои сервера\" tags=prod,db color=orange os=ubuntu tmux=on\nHost web web-alias\n    HostName 10.0.0.1\n    User deploy\n    Port 2222\n    Port 3333\n\nHost *\n    ServerAliveInterval 30\n\nMatch host x\n    User nobody\n\nHost db\n    HostName=db.example\n    ForwardAgent yes\n";
 
     #[test]
@@ -780,6 +1079,251 @@ mod tests {
         assert!(out.contains("# relaya: tags=prod\nHost web\n    HostName new"));
         assert!(out.contains("LocalForward 8080 localhost:80"));
         assert!(!out.contains("old"));
+    }
+
+    #[test]
+    fn unrelated_edit_preserves_both_proxy_orderings() {
+        let cmd = "ssh -T jump tool 'x # y' \"%h\" %p";
+        let command = format!("\tpRoXyCommand = {cmd}");
+        let jump = "  ProxyJump bastion # retain this comment";
+        let suffix = "\nHo\"st\" team other\n  Include team.conf\nMatch all\n  Include other.conf\n";
+        for (first, last, expected) in [
+            (command.as_str(), jump, BlockRoute::Command { command: cmd.into() }),
+            (jump, command.as_str(), BlockRoute::Jump { destination: "bastion".into() }),
+        ] {
+            let original = format!("Host mine\n    User old\n{first}\n  # route fallback\n{last}\n{suffix}");
+            let mut host = parse_config(original.clone()).remove(0);
+            host.user = Some("new".into());
+            let edited = config_upsert(original.clone(), host, Some("mine".into())).unwrap();
+            assert_eq!(edited, original.replace("User old", "User new"));
+            #[cfg(target_os = "macos")]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("config");
+                let effective = |text: &str| {
+                    // The file passed to ssh must not reference includes outside the fixture.
+                    std::fs::write(&path, text.strip_suffix(suffix).unwrap()).unwrap();
+                    let output = std::process::Command::new("/usr/bin/ssh")
+                        .arg("-G")
+                        .arg("-F")
+                        .arg(&path)
+                        .arg("mine")
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success());
+                    String::from_utf8(output.stdout)
+                        .unwrap()
+                        .lines()
+                        .find(|l| l.starts_with("proxyjump ") || l.starts_with("proxycommand "))
+                        .unwrap()
+                        .to_string()
+                };
+                assert_eq!(effective(&edited), effective(&original));
+            }
+            assert_eq!(config_block_route(edited, "mine".into()), expected);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metadata_preserves_include_fallback_and_ssh_effective_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let fragment = dir.path().join("fragment");
+        std::fs::write(&fragment, "User from-include\n").unwrap();
+        let original =
+            format!("Host mine\n  Include \"{}\"\n  User fallback\nHost other\n  User unchanged\n", fragment.display());
+        let effective = |text: &str| {
+            let config = dir.path().join("config");
+            std::fs::write(&config, text).unwrap();
+            let output = std::process::Command::new("/usr/bin/ssh")
+                .arg("-G")
+                .arg("-F")
+                .arg(config)
+                .arg("mine")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(String::from_utf8(output.stdout).unwrap().lines().any(|line| line == "user from-include"));
+        };
+        let mut host = parse_config(original.clone()).remove(0);
+        host.group = Some("new-group".into());
+        effective(&original);
+        let edited = config_upsert(original.clone(), host.clone(), Some("mine".into())).unwrap();
+        assert_eq!(edited, format!("# relaya: group=new-group\n{original}"));
+        effective(&edited);
+        host.user = Some("new-fallback".into());
+        assert!(config_upsert(edited, host, Some("mine".into())).is_err());
+    }
+
+    #[test]
+    fn set_route_replaces_only_proxy_lines() {
+        assert_eq!(
+            config_block_route(
+                "Host mine\n ProxyJump none\n ProxyJump other\n ProxyCommand relay %h %p\n".into(),
+                "mine".into()
+            ),
+            BlockRoute::Command { command: "relay %h %p".into() }
+        );
+        let cfg = "Host mine\n  ProxyJump old\n  ProxyUseFdpass no\n  User who\n  ProxyCommand old %h %p\nHost other\n  Include team.conf";
+        let command = "ssh -T jump tool \"%h\" '%p # literal'  ";
+        let change = |text, route| config_set_block_route(text, "mine".into(), route).unwrap();
+        let route = BlockRoute::Command { command: command.into() };
+        let edited = change(cfg.into(), route.clone());
+        assert_eq!(config_block_route(edited.clone(), "mine".into()), route);
+        assert_eq!(
+            edited,
+            format!("Host mine\n    ProxyCommand {command}\n  ProxyUseFdpass no\n  User who\nHost other\n  Include team.conf")
+        );
+        let jumped = change(edited, BlockRoute::Jump { destination: "new-jump".into() });
+        assert_eq!(
+            jumped,
+            "Host mine\n    ProxyJump new-jump\n  ProxyUseFdpass no\n  User who\nHost other\n  Include team.conf"
+        );
+        let direct = change(jumped, BlockRoute::Direct);
+        assert_eq!(config_block_route(direct.clone(), "mine".into()), BlockRoute::Direct);
+        assert_eq!(
+            change(direct, BlockRoute::Inherit),
+            "Host mine\n  ProxyUseFdpass no\n  User who\nHost other\n  Include team.conf"
+        );
+        for invalid in ["", "  ", "one\ntwo", "one\rtwo", "one\0two"] {
+            assert!(config_set_block_route(cfg.into(), "mine".into(), BlockRoute::Command { command: invalid.into() })
+                .is_err());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ssh_options(file: &std::path::Path, text: &str, alias: &str) -> String {
+        std::fs::write(file, text).unwrap();
+        let out = std::process::Command::new("/usr/bin/ssh").args(["-G", "-F"]).arg(file).arg(alias).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn stream_command_reparse_can_select_another_literal_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        let fragment = dir.path().join("fdpass");
+        std::fs::write(&fragment, "ProxyUseFdpass yes\n").unwrap();
+        for trigger in ["Match final\n", "CanonicalizeHostname always\n", "CanonicalizeHostname yes\n", ""] {
+            for setting in ["ProxyUseFdpass yes".to_owned(), format!("Include \"{}\"", fragment.display())] {
+                for early in ["", " ProxyUseFdpass no # user setting\n"] {
+                    let text = format!("{trigger}Host mine\n HostName 127.0.0.1\n{early}Host 127.0.0.1\n {setting}\n");
+                    let original = ssh_options(&file, &text, "mine");
+                    let expected = if early.is_empty() && !trigger.is_empty() { "yes" } else { "no" };
+                    assert!(original.lines().any(|l| l == format!("proxyusefdpass {expected}")), "{text}");
+                    let edited = config_set_block_route(
+                        text.clone(),
+                        "mine".into(),
+                        BlockRoute::Command { command: "relay %h %p".into() },
+                    );
+                    if early.is_empty() {
+                        assert!(edited.is_err(), "{text}");
+                        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+                    } else {
+                        let edited = edited.unwrap();
+                        let opts = ssh_options(&file, &edited, "mine");
+                        assert!(opts.lines().any(|l| l == "proxyusefdpass no"));
+                        assert!(opts.lines().any(|l| l == "proxycommand relay %h %p"));
+                        assert_eq!(config_set_block_route(edited, "mine".into(), BlockRoute::Inherit).unwrap(), text);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn stream_command_matches_isolated_openssh_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        let options = |text: &str, alias: &str| ssh_options(&file, text, alias);
+        let edit = |text: &str, cmd: &str| {
+            config_set_block_route(text.into(), "mine".into(), BlockRoute::Command { command: cmd.into() })
+        };
+        for (local, fallback) in [("", ""), ("\tProxyUseFdpass=no # keep\n", " ProxyUseFdpass yes\n")] {
+            let before = format!(
+                "Host mine\n{local}Host peer\n ProxyUseFdpass yes\nHost *\n ProxyCommand inherited %h %p\n{fallback}"
+            );
+            let after = edit(&before, "relay %h %p").unwrap();
+            let mine = options(&after, "mine");
+            assert!(mine.lines().any(|l| l == "proxyusefdpass no"));
+            assert!(mine.lines().any(|l| l == "proxycommand relay %h %p"));
+            assert_eq!(options(&before, "peer"), options(&after, "peer"));
+            assert_eq!(after, edit(&after, "relay %h %p").unwrap());
+            let restored = config_set_block_route(after, "mine".into(), BlockRoute::Inherit).unwrap();
+            assert_eq!(before, restored);
+            assert_eq!(options(&before, "mine"), options(&restored, "mine"));
+        }
+        std::fs::write(dir.path().join("fragment"), "ProxyUseFdpass yes\n").unwrap();
+        for tail in [
+            " ProxyUseFdpass yes\nHost *".into(),
+            "Host *\n ProxyUseFdpass yes".into(),
+            "Match host mine\n ProxyUseFdpass yes".into(),
+            format!("Host *\n Include \"{}/fragment\"", dir.path().display()),
+            "Host peer*\n ProxyUseFdpass no\nHost *\n ProxyUseFdpass yes".into(),
+        ] {
+            let before = format!("Host mine\n{tail}\n ProxyCommand inherited %h %p\n");
+            let original = options(&before, "mine");
+            assert!(original.lines().any(|l| l == "proxyusefdpass yes"));
+            assert!(original.lines().any(|l| l == "proxycommand inherited %h %p"));
+            assert!(edit(&before, "relay %h %p").is_err());
+            let mut host = parse_config(before.clone()).remove(0);
+            host.user = Some("new-user".into());
+            let ordinary = config_upsert(before.clone(), host, Some("mine".into())).unwrap();
+            assert_eq!(ordinary, before.replacen("Host mine\n", "Host mine\n    User new-user\n", 1));
+            let opts = options(&ordinary, "mine");
+            assert!(opts.lines().any(|l| l == "proxyusefdpass yes"));
+            assert!(opts.lines().any(|l| l == "proxycommand inherited %h %p"));
+        }
+        for prefix in [
+            "Host *\n ProxyUseFdpass yes".to_owned(),
+            "Match all\n ProxyUseFdpass yes".into(),
+            format!("Include \"{}/fragment\"", dir.path().display()),
+        ] {
+            let text = format!("{prefix}\nHost mine\n ProxyUseFdpass no\n");
+            assert!(options(&text, "mine").lines().any(|l| l == "proxyusefdpass yes"));
+            assert!(edit(&text, "relay %h %p").is_err());
+        }
+        assert!(edit("Host *\n ProxyUseFdpass no\nHost mine\n", "relay").is_ok());
+        for cmd in ["none", "\tNonE ", " = = NONE\t", "none\x0c", "\"none\"", "'none'", "none arg", "relay 'none' %p"] {
+            let original = format!("Host mine\n ProxyCommand {cmd}\n");
+            let disabled = !options(&original, "mine").lines().any(|l| l.starts_with("proxycommand "));
+            assert_eq!(edit("Host mine\n", cmd).is_err(), disabled, "{cmd:?}");
+            assert_eq!(config_block_route(original, "mine".into()) == BlockRoute::Direct, disabled);
+        }
+        let direct = config_set_block_route("Host mine\n".into(), "mine".into(), BlockRoute::Direct).unwrap();
+        assert!(!options(&direct, "mine").lines().any(|l| l.starts_with("proxycommand ")));
+    }
+
+    #[test]
+    fn complex_route_scope_is_read_only() {
+        for text in [
+            "Include base.conf\nHost mine\n",
+            "ProxyCommand global\nHost mine\n",
+            "Host *\n  ProxyJump earlier\nHost mine\n",
+            "Match exec something\n  ProxyJump earlier\nHost mine\n",
+            "Host mine\n  Include local.conf\n",
+            "Host mine other\n",
+            "Host mine\nHost Mine\n",
+        ] {
+            assert_eq!(config_block_route(text.into(), "mine".into()), BlockRoute::Unavailable);
+            assert!(config_set_block_route(text.into(), "mine".into(), BlockRoute::Direct).is_err());
+        }
+    }
+
+    #[test]
+    fn command_body_is_not_a_quoted_config_scalar_for_askpass() {
+        let directory = tempfile::tempdir().unwrap();
+        for value in ["\"none\"", "none # literal command text"] {
+            let text = format!("Host mine\n  ProxyCommand {value}\n");
+            assert!(crate::ssh_commands::config_runs_commands_in(
+                text,
+                "mine".into(),
+                directory.path().to_string_lossy().into_owned()
+            ));
+        }
     }
 
     #[test]

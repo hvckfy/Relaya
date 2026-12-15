@@ -111,6 +111,7 @@ struct SyncSettings: View {
     @ViewBuilder private func stateIcon(_ s: SyncManager.State) -> some View {
         switch s {
         case .idle: Image(systemName: "checkmark.circle").foregroundStyle(.secondary)
+        case .cacheRestored: Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.secondary)
         case .syncing: ProgressView().controlSize(.small)
         case .conflict: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
         case .failed: Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
@@ -332,6 +333,8 @@ private struct ProfileForm: View {
                                 sync.lastSync(profile).map { L("синхронизировано %@", $0.formatted(.relative(presentation: .named))) }
                                     ?? L("ещё не синхронизировалось")
                             ).foregroundStyle(.secondary)
+                        case .cacheRestored:
+                            Text(L("Локальная база SSH восстановлена; повторите синхронизацию."))
                         case .syncing:
                             ProgressView().controlSize(.small)
                             Text(L("синхронизация…")).foregroundStyle(.secondary)
@@ -373,27 +376,36 @@ struct ConflictSheet: View {
     let conflicts: [GitSync.Conflict]
     @State private var keepMine: [String: Bool] = [:]
 
+    private func isRecovery(_ conflict: GitSync.Conflict) -> Bool {
+        model.sync.profiles.first(where: { $0.id == profileID })?.backend == .iCloud && FolderSync.isBaselineRecovery(conflict.path)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(L("Конфликт синхронизации")).font(.title3.bold())
-            Text(L("Этот файл изменился и здесь, и на другом Mac. Выберите, какую версию оставить; вся история остаётся в репозитории."))
-                .foregroundStyle(.secondary)
+            Text(
+                conflicts.contains(where: isRecovery)
+                    ? L("Повреждена локальная база SSH. Можно отложить обмен или восстановить только базу из общей папки. Рабочие конфиги не изменятся.")
+                    : L("Этот файл изменился и здесь, и на другом Mac. Выберите, какую версию оставить; вся история остаётся в репозитории.")
+            )
+            .foregroundStyle(.secondary)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     ForEach(conflicts) { c in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text(c.path).font(.headline.monospaced())
+                                let recovery = isRecovery(c)
+                                Text(recovery ? "base/ssh/config" : c.path).font(.headline.monospaced())
                                 Spacer()
                                 Picker("", selection: Binding(get: { keepMine[c.path] ?? true }, set: { keepMine[c.path] = $0 })) {
-                                    Text(L("Моя версия")).tag(true)
-                                    Text(L("С другого Mac")).tag(false)
+                                    Text(recovery ? L("Отложить") : L("Моя версия")).tag(true)
+                                    Text(recovery ? L("Восстановить базу") : L("С другого Mac")).tag(false)
                                 }
                                 .pickerStyle(.segmented).labelsHidden().fixedSize()
                             }
                             HStack(alignment: .top, spacing: 8) {
-                                version(L("Моя"), c.mine, chosen: keepMine[c.path] ?? true)
-                                version(L("С другого Mac"), c.theirs, chosen: !(keepMine[c.path] ?? true))
+                                version(L("Моя"), isRecovery(c) ? L(c.mine) : c.mine, chosen: keepMine[c.path] ?? true)
+                                version(L("С другого Mac"), isRecovery(c) ? L(c.theirs) : c.theirs, chosen: !(keepMine[c.path] ?? true))
                             }
                         }
                     }
@@ -460,7 +472,7 @@ struct SyncToolbarButton: View {
             case .syncing: Label(L("Синхронизация…"), systemImage: "arrow.triangle.2.circlepath.circle")
             case .conflict: Label(L("Конфликт синхронизации"), systemImage: "exclamationmark.arrow.triangle.2.circlepath")
             case .failed: Label(L("Ошибка синхронизации"), systemImage: "exclamationmark.icloud")
-            case .idle: Label(L("Синхронизировать"), systemImage: "arrow.triangle.2.circlepath")
+            case .idle, .cacheRestored: Label(L("Синхронизировать"), systemImage: "arrow.triangle.2.circlepath")
             }
         }
         .help(
