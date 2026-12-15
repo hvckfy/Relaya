@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1794780369362,
+  "lastUpdate": 1797347918039,
   "repoUrl": "https://github.com/hvckfy/Relaya",
   "entries": {
     "Relaya core": [
@@ -195,6 +195,55 @@ window.BENCHMARK_DATA = {
           {
             "name": "terminal: feed 2000 colored lines",
             "value": 1124.96,
+            "unit": "us"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ruslan.miftakhov@dizzaract.com",
+            "name": "Ruslan",
+            "username": "ruslanmiftakhov-tech"
+          },
+          "committer": {
+            "email": "ruslan.miftakhov@dizzaract.com",
+            "name": "Ruslan",
+            "username": "ruslanmiftakhov-tech"
+          },
+          "distinct": true,
+          "id": "bd6672745af909437029990b00ce0ab6bea3226b",
+          "message": "Preserve SSH routing, host edits and folder sync history",
+          "timestamp": "2026-12-15T18:10:44+03:00",
+          "tree_id": "d3ef326d1af23f320f5e917f61a4acee34a7f521",
+          "url": "https://github.com/hvckfy/Relaya/commit/bd6672745af909437029990b00ce0ab6bea3226b"
+        },
+        "date": 1797347917451,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "ssh_config: parse 500 hosts",
+            "value": 855.37,
+            "unit": "us"
+          },
+          {
+            "name": "fuzzy: rank 500 hosts",
+            "value": 205.76,
+            "unit": "us"
+          },
+          {
+            "name": "diff: 2000 lines, 40 changed",
+            "value": 29473.77,
+            "unit": "us"
+          },
+          {
+            "name": "ssh_errors: explain a failed login",
+            "value": 12.52,
+            "unit": "us"
+          },
+          {
+            "name": "terminal: feed 2000 colored lines",
+            "value": 3968.14,
             "unit": "us"
           }
         ]
