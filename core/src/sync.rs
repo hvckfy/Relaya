@@ -8,8 +8,9 @@
 use crate::error::CoreError;
 use crate::models::{encode_sorted, try_decode_list, RemoteDesktop, Snippet, Tunnel};
 use crate::ssh_config::{aliases, parse_config, split_key_value, Document};
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use chacha20poly1305::aead::Aead;
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use cipher::KeyInit;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -748,22 +749,19 @@ const MAGIC: &[u8] = b"RLYK1";
 const MIN_ROUNDS: u32 = 10_000;
 const MAX_ROUNDS: u32 = 5_000_000;
 
-fn derive(pass: &str, salt: &[u8], rounds: u32) -> Key {
-    let mut out = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(pass.as_bytes(), salt, rounds, &mut out);
-    *Key::from_slice(&out)
+fn derive_cipher(pass: &str, salt: &[u8], rounds: u32) -> ChaCha20Poly1305 {
+    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(pass.as_bytes(), salt, rounds, &mut key[..]);
+    ChaCha20Poly1305::new((&*key).into())
 }
 
 /// RLYK1 · соль 16 · итерации (u32 BE) · nonce 12 · шифртекст+тег.
 #[uniffi::export]
 pub fn key_encrypt(data: Vec<u8>, passphrase: String, rounds: u32) -> Vec<u8> {
-    use rand::RngCore;
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut nonce);
-    let cipher = ChaCha20Poly1305::new(&derive(&passphrase, &salt, rounds));
-    let sealed = cipher.encrypt(Nonce::from_slice(&nonce), data.as_slice()).expect("encrypt");
+    let salt: [u8; 16] = rand::random();
+    let nonce: [u8; 12] = rand::random();
+    let cipher = derive_cipher(&passphrase, &salt, rounds);
+    let sealed = cipher.encrypt((&nonce).into(), data.as_slice()).expect("encrypt");
     [MAGIC, &salt, &rounds.to_be_bytes(), &nonce, &sealed].concat()
 }
 
@@ -778,8 +776,9 @@ pub fn key_decrypt(blob: Vec<u8>, passphrase: String) -> Result<Vec<u8>, CoreErr
     if !(MIN_ROUNDS..=MAX_ROUNDS).contains(&rounds) {
         return Err(CoreError::Decrypt);
     }
-    let cipher = ChaCha20Poly1305::new(&derive(&passphrase, salt, rounds));
-    cipher.decrypt(Nonce::from_slice(&blob[25..37]), &blob[37..]).map_err(|_| CoreError::Decrypt)
+    let cipher = derive_cipher(&passphrase, salt, rounds);
+    let nonce = <&Nonce>::try_from(&blob[25..37]).map_err(|_| CoreError::Decrypt)?;
+    cipher.decrypt(nonce, &blob[37..]).map_err(|_| CoreError::Decrypt)
 }
 
 /// Путь ключа для сравнения: `~/.ssh/x` и `~\\.ssh\\x` → `<ssh>/x`, `\\` → `/`, на Windows без учёта регистра.
@@ -1500,7 +1499,8 @@ fn folder_ssh_recovery_path(cached: Option<&[u8]>, local: Option<&str>, shared: 
             digest.update(data);
         }
     }
-    format!("{FOLDER_SSH_RECOVERY}{:x}", digest.finalize())
+    let hex: String = digest.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{FOLDER_SSH_RECOVERY}{hex}")
 }
 
 fn reseed_folder_ssh_cache(path: &Path, config: &str) -> Result<(), CoreError> {
@@ -1779,7 +1779,16 @@ mod tests {
 
     #[test]
     fn vault_roundtrip() {
+        fn requires_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        requires_zeroize_on_drop::<ChaCha20Poly1305>();
         let blob = key_encrypt(b"PRIVATE".to_vec(), "pw".into(), MIN_ROUNDS);
+        let fresh = key_encrypt(b"PRIVATE".to_vec(), "pw".into(), MIN_ROUNDS);
+        assert_ne!(&blob[5..21], &fresh[5..21]);
+        assert_ne!(&blob[25..37], &fresh[25..37]);
+        let mut tampered = blob.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(key_decrypt(tampered, "pw".into()), Err(CoreError::Decrypt));
+        assert_eq!(key_decrypt(blob[..37].to_vec(), "pw".into()), Err(CoreError::Decrypt));
         assert_eq!(key_decrypt(blob.clone(), "pw".into()).unwrap(), b"PRIVATE");
         assert_eq!(key_decrypt(blob.clone(), "nope".into()), Err(CoreError::Decrypt));
         // Итерации вне границ отвергаются сразу, без расчёта ключа.
@@ -1788,6 +1797,12 @@ mod tests {
             bad[21..25].copy_from_slice(&rounds.to_be_bytes());
             assert_eq!(key_decrypt(bad, "pw".into()), Err(CoreError::Decrypt));
         }
+    }
+
+    #[test]
+    fn decrypts_v0184_rlyk1() {
+        let blob = include_bytes!("../tests/fixtures/v0184.rlyk");
+        assert_eq!(key_decrypt(blob.to_vec(), "fixture-only".into()).unwrap(), b"Relaya synthetic migration fixture");
     }
 
     #[test]
@@ -2742,7 +2757,9 @@ mod tests {
         let d = dir.path().to_string_lossy().to_string();
         sync_export(p.clone(), paths(a.path()), Some("pw".into()), d.clone()).unwrap();
         let keys = dir.path().join("keys");
-        assert!(keys.join("id_ed25519.relaya-key").exists(), "ключ по умолчанию для хоста без IdentityFile");
+        let exported = fs::read(keys.join("id_ed25519.relaya-key")).unwrap();
+        assert_eq!(&exported[..5], b"RLYK1");
+        assert_eq!(&exported[21..25], &600_000u32.to_be_bytes());
         assert!(keys.join("work.relaya-key").exists(), ".pub рядом не обязателен");
         assert!(!keys.join("work.pub").exists());
         assert!(!keys.join("stray.relaya-key").exists(), "ключ, которым не пользуется ни один хост, не выгружается");
