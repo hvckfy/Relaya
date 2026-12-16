@@ -2393,14 +2393,14 @@ mod tests {
         let (local, shared) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let profile = sync_new_profile("unreadable cache".into());
         let state = local.path().join("sync").join(&profile.id);
-        let base_config = state.join("base/ssh/config");
+        let base_config = state.join("base").join("ssh/config");
         let sentinel = base_config.join("sentinel");
         fs::create_dir_all(&base_config).unwrap();
         fs::write(&sentinel, b"preserve").unwrap();
         let choices = [(".relaya-recovery/base/ssh/config@stale".to_owned(), false)].into();
         assert!(matches!(
             folder_sync_merge(profile, paths(local.path()), None, shared.path().display().to_string(), choices),
-            Err(CoreError::Io(message)) if message.contains("base/ssh/config")
+            Err(CoreError::Io(message)) if message.starts_with(&format!("{}: ", base_config.display()))
         ));
         assert_eq!(fs::read(sentinel).unwrap(), b"preserve");
         assert!(!state.join("stage").exists());
